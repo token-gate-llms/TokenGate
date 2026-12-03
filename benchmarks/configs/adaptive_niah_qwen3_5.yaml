@@ -1,0 +1,16 @@
+# Train matched models first; paths name explicit gate/adapter pairs.
+base_model: Qwen/Qwen3.5-2B
+task: niah_kamradt
+dataset: niah_kamradt
+data_root: datasets
+eval_split: tokengate/datasets/eval_splits/longbench_eval_split_niah_iso_v1.json
+gate_layer: 3
+checkpoint: results/dynamic_niah/fixed/gate_final.pt
+dynamic_checkpoint: results/dynamic_niah/dynamic/gate_final.pt
+k_values: [64, 512, 2048, 4096, 8192]
+max_new_tokens: 64
+gate_attn: flex
+include_base: false
+warmups: 1
+repeats: 3
+seed: 0

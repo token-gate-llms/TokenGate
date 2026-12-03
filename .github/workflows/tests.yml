@@ -56,6 +56,13 @@ jobs:
         run: .venv/bin/python -m tests.inference.test_prefill_memory
       - name: Benchmark and padding regressions
         run: .venv/bin/python -m pytest tests/benchmarks tests/inference/test_prefill_padding.py -q
+      - name: Dynamic retention and verified training
+        run: |
+          .venv/bin/python -m pytest tests/gate/test_retention.py tests/gate/test_retention_readout.py tests/gate/test_retention_cutoff.py \
+            tests/training/test_verified_selection.py \
+            tests/training/test_discrete_selection.py \
+            tests/training/test_reference_cache.py \
+            tests/evaluation/test_reference_verification.py -q
 
   tests:
     # Require this stable check name in the main branch's protection/ruleset.

@@ -42,6 +42,7 @@ weight decay 0.1, no decay on gate scalars, shuffled epochs, SWA off, LoRA on
 all layers).
 """
 import json
+import math
 import os
 import pickle
 import subprocess
@@ -80,6 +81,14 @@ class TokenGateConfig:
     lora_targets: Optional[List[str]] = None   # e.g. ["q_proj", "v_proj"]
     adapter_type: str = "lora"      # "lora" | "delta" (mutually exclusive with lora_rank>0)
     lora_layers: str = "all"
+    selection_mode: str = "topk"  # "nonnegative" learns per-input retention
+    selection_loss_weight: float = 1.0  # verified keep/remove supervision
+    separate_retention_readout: bool = False  # freeze reference attention; train a scalar retention readout
+    retention_cutoff: Optional[str] = None  # global/adaptive cutoff over frozen ranking
+    retention_objective: str = "verified"  # verified, verified_balanced, or disarm
+    reference_cache: Optional[str] = None  # frozen responses; train only the scoring network
+    retention_cost: float = 0.0  # cost per expected retained token for DisARM
+    retention_warmup_steps: int = 100  # linear ramp of the retained-token cost
     # ── K source (converged recipe: loguniform) ──────────────────────────────
     phase2_loguniform: bool = True  # per step: L ~ LogUniform(128, seq/2) + full sentinel
     phase2_len_list: Optional[List[int]] = None  # fixed target lengths instead
@@ -163,9 +172,33 @@ class TokenGateConfig:
         if self.phase2_loguniform and self.phase2_len_list:
             raise ValueError("phase2_loguniform and phase2_len_list are mutually "
                              "exclusive K sources")
-        if not self.phase2_loguniform and not self.phase2_len_list:
+        if self.selection_mode not in ("topk", "nonnegative"):
+            raise ValueError("selection_mode must be topk or nonnegative")
+        if self.separate_retention_readout and not self.reference_cache:
+            raise ValueError("separate retention requires reference_cache")
+        if self.retention_cutoff is not None:
+            if self.retention_cutoff not in ("global", "adaptive"):
+                raise ValueError("retention_cutoff must be global or adaptive")
+            if self.separate_retention_readout or not self.reference_cache or self.retention_objective != "verified":
+                raise ValueError("cutoff requires verified frozen references and no separate token readout")
+        if self.retention_objective not in ("verified", "verified_balanced", "disarm"):
+            raise ValueError("unknown retention_objective")
+        if self.retention_objective != "verified" or self.reference_cache:
+            if self.selection_mode != "nonnegative" or not self.reference_cache:
+                raise ValueError("retention objectives require nonnegative selection and reference_cache")
+        if not math.isfinite(self.retention_cost) or self.retention_cost < 0 or self.retention_warmup_steps < 0:
+            raise ValueError("retention cost and warmup must be nonnegative and finite")
+        if self.retention_cost and self.retention_objective != "disarm":
+            raise ValueError("retention_cost requires the disarm objective")
+        if self.selection_mode == "nonnegative":
+            if self.phase2_loguniform or self.phase2_len_list or self.k_eval:
+                raise ValueError("nonnegative selection requires phase2_loguniform=False, "
+                                 "no phase2_len_list, and k_eval=[]")
+            if not math.isfinite(self.selection_loss_weight) or self.selection_loss_weight <= 0:
+                raise ValueError("selection_loss_weight must be positive")
+        if self.selection_mode == "topk" and not self.phase2_loguniform and not self.phase2_len_list:
             raise ValueError("set a K source: phase2_loguniform=True or phase2_len_list")
-        if not self.k_eval:
+        if self.selection_mode == "topk" and not self.k_eval:
             raise ValueError("k_eval must list at least one K (the headline eval K)")
         if self.eval_val_samples < 1:
             raise ValueError("eval_val_samples must be >= 1")
@@ -191,6 +224,10 @@ class TokenGateConfig:
         else:
             self.compile_phase2 = bool(self.compile_phase2)
             self.pack_phase2 = bool(self.pack_phase2)
+        if self.selection_mode == "nonnegative" and (
+                self.attn_backend != "flex" or self.compile_phase2 or self.pack_phase2):
+            raise ValueError("nonnegative selection requires flex, compile_phase2=False, "
+                             "and pack_phase2=False")
         if self.pack_phase2 and self.attn_backend != "fa2":
             raise ValueError("pack_phase2 requires attn_backend='fa2' "
                              "(the varlen key-bias kernel)")
@@ -381,7 +418,6 @@ class TokenGateTrainer:
             "--swa-start", str(c.swa_start),
             "--swa-eval-freq", str(c.swa_eval_freq),
             "--output-dir", c.output_dir,
-            "--k-eval", *[str(k) for k in c.k_eval],
             "--scalar-lr-mult", "1",
             "--max-article-tokens", str(c.max_article_tokens),
             "--min-article-tokens", str(c.min_article_tokens),
@@ -392,6 +428,19 @@ class TokenGateTrainer:
             "--pretrain-data-root", c.data_root,
             "--eval-split-manifest", self.eval_split_path,
         ]
+        if c.selection_mode == "nonnegative":
+            args += ["--gate-selection", "nonnegative", "--selection-loss-weight",
+                     str(c.selection_loss_weight), "--retention-objective", c.retention_objective,
+                     "--retention-cost", str(c.retention_cost),
+                     "--retention-warmup-steps", str(c.retention_warmup_steps)]
+            if c.reference_cache:
+                args += ["--reference-cache", c.reference_cache]
+            if c.separate_retention_readout:
+                args.append("--separate-retention-readout")
+            if c.retention_cutoff is not None:
+                args += ["--retention-cutoff", c.retention_cutoff]
+        else:
+            args += ["--k-eval", *[str(k) for k in c.k_eval]]
         if c.optim != "adamw":
             args += ["--optimizer", c.optim]
         args += ["--weight-decay", str(c.weight_decay)]

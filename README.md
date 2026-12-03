@@ -139,6 +139,84 @@ from [Installation](#-installation) and fail fast without it; set
 `attn_backend="flex"` to train on the no-build kernels (the Qwen3.5 hybrid
 defaults to flex, and other model families must set it explicitly).
 
+### DynamicTokenGate
+
+DynamicTokenGate learns how many tokens to retain for each input. It keeps
+prunable tokens with nonnegative raw scores and always preserves the surrounding
+prompt. During training, it tests several retained sets against the same model's
+unpruned response. The smallest tested set with an identical complete response
+provides the keep/remove labels. Inference uses only the learned selection rule.
+
+The [DynamicTokenGate notebook](examples/dynamic-token-gate.ipynb) prepares NIAH,
+trains DynamicTokenGate, and plots its accuracy–latency comparison with the
+released Qwen3.5-2B TokenGate checkpoint. It reuses the baseline weights without
+retraining them.
+
+Prepare the generated NIAH dataset with the Qwen3.5 tokenizer, then train using
+the existing trainer and frozen validation/test split.
+
+```bash
+PREPARE_MODEL=Qwen/Qwen3.5-2B python datasets/niah_kamradt/niah_kamradt/prepare.py
+```
+
+```python
+from tokengate import TokenGateConfig, TokenGateTrainer
+
+config = TokenGateConfig(
+    base_model="Qwen/Qwen3.5-2B", gate_layer=3,
+    output_dir="results/dynamic_niah/dynamic",
+    learning_rate=1e-4, epochs=1, warmup_steps=100,
+    lora_rank=16, lora_alpha=32, lora_lr=1e-4,
+    lora_targets=["q_proj", "v_proj"],
+    selection_mode="nonnegative", selection_loss_weight=1.0,
+    phase2_loguniform=False, k_eval=[],
+    attn_backend="flex", compile_phase2=False, pack_phase2=False,
+    max_gen_tokens=64, num_gpus=1,
+    eval_split="tokengate/datasets/eval_splits/longbench_eval_split_niah_iso_v1.json",
+)
+TokenGateTrainer(config, train_dataset="niah_kamradt/niah_kamradt").train()
+```
+
+These are starting settings, not a validated training recipe. Reference and
+candidate responses use greedy decoding with dropout disabled. Truncated
+references receive only the full-retention task loss. Pruned candidates share
+early-layer computation for their reference losses, with sequential backward
+passes. The implementation currently uses eager FlexAttention without gradient
+checkpointing or packed execution.
+
+The public API reads the selection rule from the checkpoint. No token budget is
+needed. `n_retained` counts prunable tokens; `n_kept` includes protected tokens.
+
+```python
+from tokengate import load_model
+
+model = load_model("results/dynamic_niah/dynamic/gate_final.pt")
+output = model.generate(ids, tokenizer, max_new_tokens=64)
+reference = model.generate(ids, tokenizer, selection_mode="full", max_new_tokens=64)
+```
+
+To compare matched training runs, train a second model with the same initialization,
+data, architecture, and training schedule, using `selection_mode="topk"`,
+`phase2_loguniform=True`, `k_eval=[64, 512, 2048, 4096, 8192]`, and
+`output_dir="results/dynamic_niah/fixed"`. Select training settings on validation
+data before running the test comparison.
+
+```bash
+python benchmarks/run_benchmark.py \
+  --config benchmarks/configs/adaptive_niah_qwen3_5.yaml \
+  --split test --output results/dynamic_niah/comparison-seed0
+```
+
+The figure compares the fixed-budget accuracy–latency frontier with one
+DynamicTokenGate point. Saved results also report exact agreement with each
+checkpoint's unpruned response, retained-token counts, and generation latency.
+Multiple prespecified training seeds can be combined without rerunning inference.
+
+```bash
+python -m benchmarks.adaptive_results results/dynamic_niah/comparison-seed* \
+  --output results/dynamic_niah/aggregate
+```
+
 ## 🔍 How it works
 
 <p align="center"><img src="assets/fig1_overview.png" width="90%" alt="Figure 1: prefill with TokenGate, the gate module, and token-gated attention"></p>

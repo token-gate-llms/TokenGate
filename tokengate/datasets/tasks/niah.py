@@ -81,3 +81,14 @@ class RulerNiah8Task(_LongBenchTaskBase):
             return 0.0
         pl = (prediction or "").lower()
         return sum(1.0 for g in golds if g.lower() in pl) / len(golds)
+
+
+class NiahMultiFactTask(RulerNiah8Task):
+    """Paired retention challenge scored by retrieval of every requested fact."""
+
+    @property
+    def name(self) -> str:
+        return "niah_multifact"
+
+    def evaluate(self, prediction: str, ground_truth: str, **kwargs) -> float:
+        return float(super().evaluate(prediction, ground_truth, **kwargs) == 1.0)

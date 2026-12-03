@@ -69,6 +69,7 @@ class GenerateOutput:
     prefill_s: float         # CUDA-synced prefill wall (whole batch)
     decode_s: float          # CUDA-synced decode wall (whole batch)
     token_ids: List[List[int]]  # generated IDs, including EOS when reached
+    n_retained: Optional[List[int]] = None  # retained prunable tokens only
 
 
 class TokenGateModel:
@@ -95,24 +96,47 @@ class TokenGateModel:
         max_new_tokens: int = 20,
         max_kept_prefill_tokens: Optional[int] = None,
         streamer=None,
+        selection_mode: Optional[str] = None,
     ) -> GenerateOutput:
-        """Gated prefill + greedy decode (the standard ``generate`` call).
+        """Generate responses using the checkpoint's token-selection rule.
 
-        ids : one sequence or a batch of sequences from
-            ``apply_chat_template(..., state=...)`` — each must carry the
-            state sentinels (ValueError otherwise).
-        max_new_tokens : generation budget; the default 20 matches
-            transformers' own default generation length
-            (``GenerationConfig.max_length = 20``).
-        max_kept_prefill_tokens : at most this many state tokens survive
-            prefill into the KV cache (the paper's K). None = keep all
-            (no pruning).
-        streamer : optional object with ``put(cpu_token_ids)`` and ``end()``.
-            Receives one generated token per batch row as a CPU tensor shaped
-            [batch_size, 1], including EOS, in input order. Ignore tokens after
-            each row's first EOS. Prompt tokens are not emitted. None leaves
-            generation unchanged.
+        Args:
+            ids: One prompt or a batch from apply_chat_template(state=...).
+                Each prompt must contain the prunable-span sentinels.
+            tokenizer: Tokenizer used to render the prompts and decode responses.
+            max_new_tokens: Maximum generated tokens, including EOS.
+            max_kept_prefill_tokens: Fixed retained-token budget. Omit it for
+                DynamicTokenGate. Fixed-budget checkpoints retain all prunable
+                tokens when both budget and selection_mode are omitted.
+            streamer: Optional object receiving CPU token IDs shaped [batch, 1]
+                through put(), followed by end(). Ignore tokens after a row's EOS.
+            selection_mode: None follows the checkpoint rule. "fixed" requires
+                a budget; "full" retains every prunable token. These diagnostic
+                overrides do not change the checkpoint configuration.
+
+        Returns:
+            Responses, timings, original retained positions, and token counts.
+            n_retained counts prunable tokens; n_kept includes protected tokens.
+
+        Raises:
+            ValueError: Prompts, budget, or selection mode are invalid.
         """
+        if selection_mode not in (None, "fixed", "full"):
+            raise ValueError("selection_mode must be None, 'fixed', or 'full'")
+        if max_kept_prefill_tokens is not None:
+            if (isinstance(max_kept_prefill_tokens, bool)
+                    or not isinstance(max_kept_prefill_tokens, int)
+                    or max_kept_prefill_tokens < 0):
+                raise ValueError("max_kept_prefill_tokens must be a nonnegative integer")
+            if selection_mode == "full":
+                raise ValueError("full selection does not accept a token budget")
+            if (getattr(self.gate, "selection_mode", "topk") == "nonnegative"
+                    and selection_mode is None):
+                raise ValueError("use selection_mode='fixed' to override DynamicTokenGate")
+        elif selection_mode == "fixed":
+            raise ValueError("fixed selection requires max_kept_prefill_tokens")
+        if not ids:
+            raise ValueError("generate requires at least one prompt")
         if ids and isinstance(ids[0], int):
             ids = [ids]
         split = [split_state_span(list(seq)) for seq in ids]
@@ -124,14 +148,16 @@ class TokenGateModel:
         from tokengate.e2e_gate.decode.gate_decode import generate_batch
         res = generate_batch(
             self.model, self.gate, tokenizer, clean_ids, starts, ends,
-            self.gate_layer, k, max_new_tokens, streamer=streamer)
+            self.gate_layer, k, max_new_tokens, streamer=streamer,
+            **({"selection_mode": selection_mode} if selection_mode is not None else {}))
         kept_pos = [res.kept_pos[b, :n].cpu().tolist()
                     for b, n in enumerate(res.n_kepts)]
         return GenerateOutput(
             answers=res.answers, n_kept=res.n_kepts,
             n_state=[e - s for s, e in zip(starts, ends)],
             kept_pos=kept_pos,
-            prefill_s=res.prefill_s, decode_s=res.decode_s, token_ids=res.token_ids)
+            prefill_s=res.prefill_s, decode_s=res.decode_s, token_ids=res.token_ids,
+            n_retained=res.K_clampeds)
 
 
 def load_model(

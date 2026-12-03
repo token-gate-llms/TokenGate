@@ -55,6 +55,7 @@ def prefill_phase_ms() -> dict:
 from tokengate.e2e_gate.gate_module.e2e_gate_module import (
     E2EGate, CastLinear, assert_fp32_params,
 )
+from tokengate.e2e_gate.gate_module.retention import select_indices
 from tokengate.e2e_gate.attn.kv_cache import PrefillCache
 from tokengate.e2e_gate.attn.qwen3_flex_attention import (
     set_gate_bias_for_layers,
@@ -128,15 +129,31 @@ def _select_indices(
     b_for_topk: torch.Tensor,
     K_clamped: int,
     gate,
+    *,
+    raw_scores=None,
+    retained_indices=None,
+    selection_mode=None,
 ) -> torch.Tensor:
-    """Dispatch to the active selection mode (topk or threshold).
+    """Apply the checkpoint rule or an explicit retained-set override.
 
     ``gate.selection_mode == "topk"`` (default) preserves the prior behaviour
     exactly (random-K baseline still applies when ``gate.random_topk`` is set).
     ``"threshold"`` ignores ``K_clamped`` and keeps every article token whose
     sigmoid(b) exceeds ``gate.tau``.
     """
-    if getattr(gate, "selection_mode", "topk") == "threshold":
+    from .retention_readout import retention_scores
+
+    if raw_scores is not None:
+        raw_scores = retention_scores(gate, raw_scores)
+    mode = selection_mode or getattr(gate, "selection_mode", "topk")
+    if retained_indices is not None or mode in ("nonnegative", "fixed", "full"):
+        if raw_scores is None:
+            raise ValueError("raw scores are required for explicit or nonnegative selection")
+        return select_indices(raw_scores, mode=mode, count=K_clamped,
+                              indices=retained_indices)
+    if b_for_topk.numel() == 0:
+        return torch.empty(0, dtype=torch.long, device=b_for_topk.device)
+    if mode == "threshold":
         return _select_threshold(b_for_topk, getattr(gate, "tau", 0.5))
     return _select_topk_or_random(
         b_for_topk, K_clamped, getattr(gate, "random_topk", False),
@@ -197,6 +214,8 @@ def _accumulate_gate_sparsity(gate, b_agg: torch.Tensor, n_kept: int) -> None:
     eval loss loop and ``False`` after, so eval can compute the same penalty
     component for W&B without polluting the training step's accumulation.
     """
+    if getattr(gate, "selection_mode", "topk") == "nonnegative":
+        return
     if not gate.training and not getattr(gate, "_sparsity_eval_capture", False):
         return
     mode = getattr(gate, "sparsity_mode", "soft_mean")
@@ -509,6 +528,9 @@ def gate_branch_hs(gate, model, gate_layer, boundary):
         return compiled(boundary)
     layer = model.model.layers[gate_layer]
     z = layer.post_attention_layernorm(boundary)
+    if getattr(gate, "retention_readout", None) is not None:
+        from .retention_readout import branch_scores
+        return branch_scores(gate, z).to(boundary.dtype)
     # The branch computes in z's dtype (the backbone's): its params are fp32 storage
     # and CastLinear casts them to the input dtype per forward.
     if getattr(gate, "absorbed_readout", False):
@@ -552,6 +574,8 @@ def compile_gate_branch(gate, model, gate_layer) -> None:
     kernel-parity configuration.  Fusing the norm, the activation and the casts
     changes their roundings, so the selection is no longer training's: never
     for the bit-exact configuration (load_gate_model wires it for compile "all")."""
+    if getattr(gate, "retention_readout", None) is not None:
+        raise ValueError("separate retention requires the uncompiled scoring branch")
     br = getattr(gate, "gate_branch", None)
     if br is None:
         raise ValueError("compile_gate_branch: the gate has no scoring branch")
@@ -917,7 +941,7 @@ def compute_gate_scores_and_topk(
     b_scores = gate.aggregate(b)  # always (n_article,)
 
     b_for_topk = b_scores.detach() if detach_topk else b_scores
-    topk_local = _select_indices(b_for_topk, K_clamped, gate)
+    topk_local = _select_indices(b_for_topk, K_clamped, gate, raw_scores=h_article_cast)
     # Accumulate sparsity term on the *grad-tracked* b_scores (not the detached
     # b_for_topk), so the soft-sigmoid penalty can backprop into the gate even
     # though selection itself is non-differentiable.
@@ -1196,7 +1220,7 @@ def prefill_for_decode(
     # (n_art,) or (n_art, H)
     K_clamped = max(1, min(K, n_art))
     b_scores = gate.aggregate(b)  # (n_art,) — scalar for top-K selection
-    topk_local = _select_indices(b_scores, K_clamped, gate)  # article-relative indices
+    topk_local = _select_indices(b_scores, K_clamped, gate, raw_scores=h_art_cast)  # article-relative indices
 
     # Build keep mask over full sequence
     keep_indices = _keep_indices(topk_local, article_start, article_end, seq_len, hs_device)
@@ -1276,6 +1300,11 @@ def prefill_batch_for_decode(
     gate_layer: int,
     K: int,
     prune_below_gate: bool = False,
+    *,
+    retained_indices=None,
+    selection_mode=None,
+    raw_scores_out=None,
+    reference_scores_out=None,
 ) -> Tuple[torch.Tensor, DynamicCache, torch.Tensor, List[int], List[int]]:
     """Batched Phase 1 → gate → prune → Phase 2 → first token for B prompts.
 
@@ -1307,7 +1336,12 @@ def prefill_batch_for_decode(
         article_starts: List of B ints — article start position in each prompt.
         article_ends: List of B ints — article end position in each prompt.
         gate_layer: Layer index where the gate is applied.
-        K: Number of article tokens to keep.
+        K: Number of article tokens to keep in fixed-budget mode.
+        retained_indices: Optional list of explicit span-relative int64 tensors,
+            one per input; overrides automatic selection without changing the gate.
+        selection_mode: Optional "fixed" or "full" override of the checkpoint rule.
+        raw_scores_out: Optional list receiving detached [prunable_tokens, 1]
+            scores for offline candidate construction.
 
     Returns:
         first_tokens : (B, 1) int64 — argmax first token per sample.
@@ -1320,6 +1354,16 @@ def prefill_batch_for_decode(
     if _PHASE2_GRAPHS == 1:
         torch.compiler.cudagraph_mark_step_begin()
     B = len(prompt_ids_list)
+    if not B or len(article_starts) != B or len(article_ends) != B:
+        raise ValueError("one prunable span is required for every nonempty prompt batch")
+    if retained_indices is not None and len(retained_indices) != B:
+        raise ValueError("one retained-index tensor is required per prompt")
+    mode = selection_mode or getattr(gate, "selection_mode", "topk")
+    for ids, start, end in zip(prompt_ids_list, article_starts, article_ends):
+        if not 0 <= start <= end <= len(ids):
+            raise ValueError("prunable span lies outside its prompt")
+        if mode == "nonnegative" and end == len(ids):
+            raise ValueError("nonnegative selection requires a protected final prompt token")
     inner = model.model
     device = next(model.parameters()).device
     _rf = torch.profiler.record_function
@@ -1407,9 +1451,20 @@ def prefill_batch_for_decode(
         b_scores = gate(h_art_cast)
 
         _Kb = K[b_idx] if isinstance(K, (list, tuple)) else K  # per-sample K (fractional-K eval)
-        K_clamped = max(1, min(_Kb, n_art))
+        if mode == "fixed" and (type(_Kb) is not int or _Kb < 0):
+            raise ValueError("fixed selection requires a nonnegative integer budget")
+        K_clamped = max(0 if mode in ("fixed", "nonnegative") else 1, min(_Kb, n_art))
         b_agg = gate.aggregate(b_scores)  # (n_art,)
-        topk_local = _select_indices(b_agg, K_clamped, gate)
+        topk_local = _select_indices(
+            b_agg, K_clamped, gate, raw_scores=h_art_cast,
+            retained_indices=None if retained_indices is None else retained_indices[b_idx],
+            selection_mode=selection_mode,
+        )
+        if raw_scores_out is not None:
+            from .retention_readout import retention_scores
+            raw_scores_out.append(retention_scores(gate, h_art_cast).detach())
+        if reference_scores_out is not None:
+            reference_scores_out.append(h_art_cast[..., :1].detach())
 
         # Kept positions in ascending order, without the boolean-mask nonzero
         # (a host sync) -- the same tensor: prefix, the selected article
@@ -1420,6 +1475,8 @@ def prefill_batch_for_decode(
             torch.arange(article_end, seq_len, device=hs_device),
         ])
         n_kept = keep_indices.shape[0]
+        if n_kept == 0 or int(keep_indices[-1]) != seq_len - 1:
+            raise ValueError("selection must preserve the final prompt prediction position")
         # Effective kept article count — equals K_clamped in top-K mode but
         # is sample-dependent in threshold mode; downstream uses this for
         # pruned_ctx_len.
@@ -1587,6 +1644,10 @@ def forward_with_gate_batched(
     frozen_backbone: bool = True,
     prune_phase1_kv: bool = True,
     lora_start_layer: int = -1,
+    *,
+    raw_scores_out=None,
+    answer_only: bool = False,
+    retention_sampler=None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Batched forward with gate — shared implementation for training and eval loss.
 
@@ -1595,7 +1656,7 @@ def forward_with_gate_batched(
         gate: E2E gate module.
         batch_data: List of dicts with keys:
             input_ids (List[int]), article_start, article_end,
-            ctx_len, n_ans, K.
+            ctx_len, n_ans, K; optionally retained_indices or selection_mode.
         gate_layer: Layer index for gate.
         frozen_backbone: If True run Phase 1 under no_grad.
         prune_phase1_kv: If True prune Phase 1 KV to match Phase 2 lengths.
@@ -1604,10 +1665,20 @@ def forward_with_gate_batched(
             lora_start_layer..gate_layer run under enable_grad so LoRA
             adapter gradients can flow.  -1 means no LoRA active.
 
+        raw_scores_out: Optional output list of live [prunable_tokens, 1]
+            scores per input, before attention normalization, for selection loss.
+        answer_only: Project only positions that predict answer tokens through
+            the language-model head. This avoids allocating vocabulary logits
+            for the entire prompt when computing a response loss.
+        retention_sampler: Optional training callback receiving raw prompt
+            scores and the batch index, returning explicit retained indices.
+            It runs without gradients before sequence compaction.
+
     Returns:
-        logits: (B, max_n_kept, vocab_size)
-        loss_mask: (B, max_n_kept) bool — True at answer token positions.
-        padding_mask: (B, max_n_kept) bool — True at valid (non-padding) positions.
+        logits: (B, max_n_kept, vocab_size), or (B, max_n_ans, vocab_size)
+            when answer_only=True.
+        loss_mask: Boolean mask over logits positions that predict answer tokens.
+        padding_mask: Boolean mask over valid (non-padding) logits positions.
     """
     inner = model.model
     device = next(model.parameters()).device
@@ -1705,7 +1776,21 @@ def forward_with_gate_batched(
         b_agg_grad = gate.aggregate(b)
         with torch.no_grad():
             b_agg = b_agg_grad.detach()
-            topk_local = _select_indices(b_agg, K_clamped, gate)
+            retained = item.get("retained_indices")
+            if retention_sampler is not None:
+                if retained is not None:
+                    raise ValueError("choose explicit indices or a retention sampler")
+                from .retention_readout import retention_scores
+                retained = retention_sampler(
+                    retention_scores(gate, h_article_cast).detach(), b_idx)
+            topk_local = _select_indices(
+                b_agg, K_clamped, gate, raw_scores=h_article_cast,
+                retained_indices=retained,
+                selection_mode=item.get("selection_mode"),
+            )
+        if raw_scores_out is not None:
+            from .retention_readout import retention_scores
+            raw_scores_out.append(retention_scores(gate, h_article_cast))
         _accumulate_gate_sparsity(gate, b_agg_grad, int(topk_local.shape[0]))
 
         seq_len = len(item["input_ids"])
@@ -1807,10 +1892,8 @@ def forward_with_gate_batched(
 
     # ── Final norm + lm_head ──────────────────────────────────────────────────
     hs_pruned = inner.norm(hs_pruned)
-    logits = model.lm_head(hs_pruned)  # (B, max_n_kept, vocab_size)
-
     # ── Build loss mask for answer positions ──────────────────────────────────
-    loss_mask = torch.zeros(batch_size, max_n_kept, dtype=torch.bool, device=logits.device)
+    loss_mask = torch.zeros(batch_size, max_n_kept, dtype=torch.bool, device=hs_pruned.device)
     for b_idx, item in enumerate(batch_data):
         _, keep_indices, _, art_start, art_end, _, K_clamped = all_keep_indices[b_idx]
         ctx_len = item["ctx_len"]
@@ -1822,6 +1905,19 @@ def forward_with_gate_batched(
         ans_end_logit = ans_start_logit + n_ans
         if ans_end_logit <= n_kept:
             loss_mask[b_idx, ans_start_logit:ans_end_logit] = True
+
+    if answer_only:
+        answer_lengths = loss_mask.sum(dim=1)
+        hs_pruned = torch.nn.utils.rnn.pad_sequence(
+            [states[mask] for states, mask in zip(hs_pruned, loss_mask)],
+            batch_first=True,
+        )
+        loss_mask = (
+            torch.arange(hs_pruned.shape[1], device=hs_pruned.device)[None, :]
+            < answer_lengths[:, None]
+        )
+        padding_mask = loss_mask
+    logits = model.lm_head(hs_pruned)
 
     return logits, loss_mask, padding_mask
 
@@ -2058,7 +2154,12 @@ def forward_backward_with_gate_multi_K_detach(
             K_clamped = max(1, min(K, meta["n_art"]))
             b_agg_grad = gate.aggregate(b)
             with torch.no_grad():
-                topk_local = _select_indices(b_agg_grad.detach(), K_clamped, gate)
+                explicit = item.get("retained_indices_by_count", {}).get(K)
+                topk_local = _select_indices(
+                    b_agg_grad.detach(), K_clamped, gate,
+                    raw_scores=gate_hs_d[b_idx, meta["article_start"]:meta["article_end"]],
+                    retained_indices=explicit,
+                )
             _accumulate_gate_sparsity(gate, b_agg_grad, int(topk_local.shape[0]))
             seq_len = meta["seq_len"]
             keep_indices = _keep_indices(topk_local, meta["article_start"], meta["article_end"], seq_len, hs_device)
@@ -2243,6 +2344,9 @@ def forward_backward_with_gate_multi_K_detach(
             _e_k_fwd.append(_ekf)
         if loss_K is not None:
             (loss_K * inv).backward(retain_graph=(ki < M - 1))
+            # These locals otherwise keep the preceding candidate's saved
+            # activations alive while the next candidate runs its forward pass.
+            del sample_logits, ce
         del hs_pruned, loss_K
         if phase2_grad_checkpoint:
             # Release cached allocator segments between targets: with the

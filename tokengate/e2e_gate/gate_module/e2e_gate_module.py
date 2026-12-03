@@ -247,9 +247,9 @@ class E2EGate(nn.Module):
         tau: float = 0.5,
     ):
         super().__init__()
-        if selection_mode not in ("topk", "threshold"):
+        if selection_mode not in ("topk", "threshold", "nonnegative"):
             raise ValueError(
-                f"selection_mode must be 'topk' or 'threshold', got {selection_mode!r}"
+                f"selection_mode must be 'topk', 'threshold', or 'nonnegative', got {selection_mode!r}"
             )
         if n_layers_bias <= 0:
             raise ValueError(
@@ -260,14 +260,14 @@ class E2EGate(nn.Module):
         self.d_model = d_model
         self.n_heads = n_heads
         self.n_layers_bias = n_layers_bias
-        # Adaptive-K selection mode.  "topk" is the lanes' configuration; in
-        # "threshold" mode the gate keeps article tokens whose sigmoid(b) > tau,
-        # producing a sample-dependent K.
+        # Nonnegative selection uses raw scores; threshold uses normalized biases.
         self.selection_mode = selection_mode
         self.tau = float(tau)
 
         # The scoring branch (attached post-construction by trainer / loader).
         self.gate_branch = None
+        self.retention_readout = None
+        self.retention_cutoff = None
 
         # ── Shared parameters ─────────────────────────────────────────────────
         if n_heads > 1:
@@ -350,9 +350,9 @@ class E2EGate(nn.Module):
 
         Parameters
         ----------
-        scores : Tensor, shape (n_article, 1)
-            Raw per-token scores from the absorbed scoring branch
-            (gate_forward.gate_branch_hs output — already width 1).
+        scores : Tensor, shape (n_article, 1) or (n_article, 2)
+            Raw per-token scores from gate_forward.gate_branch_hs. Gates with
+            a separate retention readout use only the frozen first column here.
 
         Returns
         -------
@@ -361,6 +361,12 @@ class E2EGate(nn.Module):
             else           : (n_article, n_heads), or (n_article,) if n_heads == 1
         """
         raw = scores
+        if self.retention_readout is not None:
+            if scores.shape[-1] != 2:
+                raise ValueError("separate retention expects two score columns")
+            # The reference computation is fixed even though the packed tensor
+            # also contains trainable retention logits.
+            raw = scores[..., :1].detach()
         _gs = F.softplus(self.gate_scale)
         # (n_art, 1) -> (n_art, L', H): the SAME score at every (layer, head).
         # expand, not repeat: no copy, and the gradient sums back into the one
@@ -369,6 +375,8 @@ class E2EGate(nn.Module):
         # the layers and heads downstream is gate_scale, which stays (L', H).
         b = raw.view(*raw.shape[:-1], 1, 1).expand(
             *raw.shape[:-1], self.n_layers_bias, self.n_heads)
+        if raw.shape[-2] == 0:
+            return b * _gs
         # RMS-normalize per (layer, head) over the SEQUENCE axis (dim -3).
         # W_g owns the PATTERN, gate_scale owns the SCALE.
         _bn = self._seq_rms_norm_qwen(b, -3)
@@ -411,6 +419,8 @@ def save_gate(gate: E2EGate, path: str, metadata: Dict[str, Any] = None) -> None
             "n_layers_bias": gate.n_layers_bias,
             "selection_mode": gate.selection_mode,
             "tau": gate.tau,
+            "separate_retention_readout": gate.retention_readout is not None,
+            "retention_cutoff": gate.retention_cutoff.mode if gate.retention_cutoff is not None else None,
             # finalized constants (validated, not configurable, on load):
             "head_agg": "avg",
             "per_layer_gate": True,
@@ -516,6 +526,12 @@ def load_gate(path: str) -> Tuple[E2EGate, Dict[str, Any]]:
     # trains with, so bench / compressor numerics match training.  bf16 weights from
     # a pre-fp32-storage checkpoint upcast exactly on load.
     to_cast_linears(gate.gate_branch)
+    if obj.get("separate_retention_readout", False):
+        from .retention_readout import enable_retention_readout
+        enable_retention_readout(gate)
+    if obj.get("retention_cutoff"):
+        from .retention_cutoff import enable_retention_cutoff
+        enable_retention_cutoff(gate, obj["retention_cutoff"])
     _missing, _unexpected = gate.load_state_dict(sd, strict=False)
     if _missing or _unexpected:
         raise RuntimeError(

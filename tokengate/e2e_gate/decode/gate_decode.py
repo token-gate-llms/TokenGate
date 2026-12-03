@@ -98,6 +98,10 @@ def generate_batch(
     decode_phase2_form: bool = True,
     prune_below_gate: bool = False,
     streamer=None,
+    retained_indices=None,
+    selection_mode=None,
+    raw_scores_out=None,
+    reference_scores_out=None,
 ) -> GateDecodeResult:
     """Batched gate prefill + greedy decode.
 
@@ -132,6 +136,10 @@ def generate_batch(
             model, gate, prompt_ids_list, article_starts, article_ends,
             gate_layer, max_kept_prefill_tokens,
             prune_below_gate=prune_below_gate,
+            **({"retained_indices": retained_indices} if retained_indices is not None else {}),
+            **({"selection_mode": selection_mode} if selection_mode is not None else {}),
+            **({"raw_scores_out": raw_scores_out} if raw_scores_out is not None else {}),
+            **({"reference_scores_out": reference_scores_out} if reference_scores_out is not None else {}),
         )
     B = first_toks.shape[0]
     if streamer is not None:

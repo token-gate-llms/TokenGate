@@ -24,7 +24,7 @@ from tokengate.datasets.tasks.longbench import (
     LongBenchLCCTask,
     LongBenchRepoBenchPTask,
 )
-from tokengate.datasets.tasks.niah import NiahKamradtTask, RulerNiah8Task
+from tokengate.datasets.tasks.niah import NiahKamradtTask, NiahMultiFactTask, RulerNiah8Task
 from tokengate.datasets.tasks.biodex_reactions import BiodexReactionsTask
 
 # Canonical registry ----------------------------------------------------------
@@ -36,6 +36,7 @@ TASK_REGISTRY = {
     "niah_kamradt_64k":                 NiahKamradtTask,
     "niah_kamradt_128k":                NiahKamradtTask,
     "ruler_niah8":                      RulerNiah8Task,
+    "niah_multifact":                   NiahMultiFactTask,
     # 2WikiMQA full-Wikipedia multi-hop twin (the iso_2wiki trained pair).
     "natural_questions_qa":             NaturalQuestionsQATask,
     "mfqa_style":                       MFQAStyleTask,
@@ -79,6 +80,7 @@ TASK_CATEGORY = {
     "niah_kamradt_64k":               "synthetic",
     "niah_kamradt_128k":              "synthetic",
     "ruler_niah8":                    "synthetic",
+    "niah_multifact":                 "synthetic",
     "natural_questions_qa":           "qa",
     "mfqa_style":                     "qa",
     "multihop_style":                 "qa",

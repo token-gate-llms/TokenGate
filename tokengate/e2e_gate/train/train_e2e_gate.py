@@ -8,7 +8,9 @@ The gate learns a per-token bias b_j = W_B @ x_j^L that:
 Training uses SFT (cross-entropy on ground-truth answers); per-step K
 targets come from the configured phase-2 target source (--phase2-loguniform
 / --phase2-len-list / --phase2-bucket-lists).  Gradients flow through the
-attention bias for the selected top-K tokens (MoE-style).
+attention bias for the selected top-K tokens (MoE-style). With
+--gate-selection nonnegative, verified candidate responses supervise the raw
+scoring network and determine a retained count independently for each input.
 
 Usage
 -----
@@ -1627,6 +1629,8 @@ _TRAIN_STATE_RE = re.compile(r"^train_state_step(\d+)\.pt$")
 def _require_k_eval(args) -> list:
     """Eval K list; --k-eval is mandatory (the legacy k_set /
     (k_low+k_high)//2 fallbacks were removed 2026-08-25)."""
+    if getattr(args, "gate_selection", "topk") == "nonnegative":
+        return [0]  # one automatic-retention evaluation, no fixed budget
     if not getattr(args, "k_eval", None):
         raise ValueError(
             "--k-eval is required: the legacy fallbacks (k_set, "
@@ -1639,7 +1643,9 @@ def _require_k_eval(args) -> list:
 # resuming run.  A mismatch raises rather than silently mis-resuming (per
 # the "fail loudly" working agreement in CLAUDE.md).
 _RESUME_CRITICAL_ARGS = (
-    "gate_layer",
+    "gate_layer", "gate_selection", "selection_loss_weight", "max_gen_tokens",
+    "retention_objective", "reference_cache", "retention_cost", "retention_warmup_steps",
+    "separate_retention_readout", "retention_cutoff",
     "phase2_len_list", "phase2_bucket_lists", "phase2_loguniform",
     "length_buckets",
     "base_model", "task", "dataset",
@@ -1759,15 +1765,13 @@ def _save_train_state(
     swa_adapter_sd: Optional[dict] = None,
     no_compress_per_group: Optional[dict] = None,
     no_compress_per_ds: Optional[dict] = None,
+    rank_random_states: Optional[list] = None,
 ) -> None:
     """Persist mid-run resume state next to the periodic gate checkpoint.
 
-    Called inside the periodic-checkpoint `is_main` block, so the saved RNG
-    state is rank 0's only.  Non-zero ranks re-seed deterministically from
-    ``args.seed + rank`` on resume — their batch sequence diverges from the
-    original run, but each rank's stream is still reproducible.  The model's
-    randomness is dominated by rank-0 sampling (rng) plus warmup-only torch
-    init, so skipping torch.{cuda}_rng_state is fine in practice.
+    DynamicTokenGate supplies per-rank sampling, Python, NumPy, CPU Torch,
+    and CUDA RNG states. Other modes retain the existing rank-0 sampling
+    state. The optimizer, scheduler, and averaged weights are stored together.
 
     Also stores the step-0 no-compression baseline
     metrics so a resumed run can re-emit them as flat W&B reference lines
@@ -1782,6 +1786,7 @@ def _save_train_state(
         "swa_adapter_state": ({k: v.detach().cpu() for k, v in swa_adapter_sd.items()}
                               if swa_adapter_sd is not None else None),
         "rng_state": rng.getstate(),
+        "rank_random_states": rank_random_states,
         "wandb_run_id": wandb_run_id,
         "args_critical": {k: getattr(args, k, None) for k in _RESUME_CRITICAL_ARGS},
         "no_compress_per_group": no_compress_per_group or {},
@@ -1791,6 +1796,7 @@ def _save_train_state(
 
 
 def train(args):
+    _validate_dynamic_args(args)
     # ── Distributed setup ─────────────────────────────────────────────────────
     local_rank = int(os.environ.get("LOCAL_RANK", 0))
     rank       = int(os.environ.get("RANK", 0))
@@ -2175,6 +2181,7 @@ def train(args):
     if args.resume_gate:
         gate, meta = load_gate(args.resume_gate)
         gate = gate.to(device).to(torch.float32)
+        gate.selection_mode = args.gate_selection
         if is_main:
             print(f"[train] Resumed gate from {args.resume_gate}")
     if _resume_state is not None:
@@ -2189,6 +2196,12 @@ def train(args):
         # weights upcast exactly); the branch computes in the backbone dtype
         # regardless of its param dtype (CastLinear).
         _gate_obj = torch.load(_gate_ckpt_path, map_location="cpu", weights_only=False)
+        if _gate_obj.get("separate_retention_readout", False) and gate.retention_readout is None:
+            from tokengate.e2e_gate.gate_module.retention_readout import enable_retention_readout
+            enable_retention_readout(gate)
+        if _gate_obj.get("retention_cutoff") and gate.retention_cutoff is None:
+            from tokengate.e2e_gate.gate_module.retention_cutoff import enable_retention_cutoff
+            enable_retention_cutoff(gate, _gate_obj["retention_cutoff"])
         gate.load_state_dict(_gate_obj["state_dict"])
         del _gate_obj
         gate = gate.to(device)
@@ -2210,6 +2223,36 @@ def train(args):
             del _lora_sd
             if is_main:
                 print(f"[train] Restored LoRA weights from {_lora_ckpt_path}")
+
+    reference_cache = None
+    if args.reference_cache:
+        from tokengate.e2e_gate.train.reference_cache import ReferenceCache
+        reference_cache = ReferenceCache(
+            args.reference_cache, gate_path=args.resume_gate,
+            adapter_path=args.resume_lora, base_model=args.base_model)
+        model.requires_grad_(False)
+        gate.requires_grad_(False)
+        if args.retention_cutoff:
+            from tokengate.e2e_gate.gate_module.retention_cutoff import enable_retention_cutoff
+            if gate.retention_cutoff is None:
+                enable_retention_cutoff(gate, args.retention_cutoff)
+            if gate.retention_cutoff.mode != args.retention_cutoff:
+                raise ValueError("checkpoint cutoff mode differs from requested mode")
+            gate.retention_cutoff.requires_grad_(True)
+        elif args.separate_retention_readout:
+            from tokengate.e2e_gate.gate_module.retention_readout import enable_retention_readout
+            if gate.retention_readout is None:
+                enable_retention_readout(gate)
+            gate.retention_readout.requires_grad_(True)
+        else:
+            if gate.retention_readout is not None:
+                raise ValueError("a separate-readout checkpoint requires --separate-retention-readout")
+            if gate.retention_cutoff is not None:
+                raise ValueError("a cutoff checkpoint requires --retention-cutoff")
+            gate.gate_branch.requires_grad_(True)
+        lora_params = []
+        lora_start_layer = -1
+        _adapter_norm_groups = {}
 
     if is_main:
         # requires_grad filter on BOTH sides: a frozen gate (--random-topk,
@@ -3335,7 +3378,7 @@ def train(args):
     # from the deployment K to the smallest K without anything in the logs saying so.
     # Take the first K as WRITTEN in the config instead: the per-dataset scripts list the
     # deployment K first.  Fail loudly rather than fall back if that isn't a real eval K.
-    if args.gate_selection == "threshold":
+    if args.gate_selection in ("threshold", "nonnegative"):
         k_primary = k_eval_list[0]                      # tau runs: only one ordering
     else:
         k_primary = args.k_eval[0]
@@ -3396,7 +3439,8 @@ def train(args):
                          "phase2-bucket-lists)")
     if not (getattr(args, "phase2_len_list", None)
             or getattr(args, "phase2_bucket_lists", None)
-            or getattr(args, "phase2_loguniform", False)):
+            or getattr(args, "phase2_loguniform", False)
+            or args.gate_selection == "nonnegative"):
         raise ValueError(
             "No K source configured: set one of --phase2-loguniform / "
             "--phase2-len-list / --phase2-bucket-lists.")
@@ -3407,11 +3451,19 @@ def train(args):
         # placeholder so any path that would consume it directly (packed
         # sequences, a 1-element phase2 list) fails loudly instead of
         # silently training at a legacy K.
-        return -1
+        return n_art if args.gate_selection == "nonnegative" else -1
 
     # Each rank uses a different seed so they sample non-overlapping batches.
     rng = random.Random(args.seed + rank)
-    if _resume_state is not None and is_main:
+    if _resume_state is not None and args.gate_selection == "nonnegative":
+        states = _resume_state.get("rank_random_states")
+        if states is None or len(states) != world_size:
+            raise ValueError("DynamicTokenGate resume requires saved RNG states for this world size")
+        rng.setstate(states[rank]["sampling"])
+        random.setstate(states[rank]["python"])
+        torch.set_rng_state(states[rank]["torch"].cpu())
+        torch.cuda.set_rng_state(states[rank]["cuda"].cpu(), device)
+    elif _resume_state is not None and is_main:
         # Only rank 0's `rng` was saved (see _save_train_state docstring).
         # Other ranks keep their fresh args.seed + rank initialization.
         rng.setstate(_resume_state["rng_state"])
@@ -3527,6 +3579,8 @@ def train(args):
     _tb_bucket_arr: Dict[int, "np.ndarray"] = {}
     _tb_bucket_p: Dict[int, "np.ndarray"] = {}
     _tb_rng = np.random.default_rng(int(args.seed) * 7919 + rank)
+    if _resume_state is not None and args.gate_selection == "nonnegative":
+        _tb_rng.bit_generator.state = _resume_state["rank_random_states"][rank]["numpy"]
     if _target_balanced and _length_buckets is not None and _packed_keep_prob is not None:
         _new_bw = []
         for _bi in _nonempty_buckets:
@@ -4067,11 +4121,26 @@ def train(args):
         """
         if args.profile:          # throughput-only run: no checkpoint I/O
             return
+        rank_random_states = None
+        if args.gate_selection == "nonnegative":
+            local_state = {"sampling": rng.getstate(), "python": random.getstate(),
+                           "torch": torch.get_rng_state(),
+                           "cuda": torch.cuda.get_rng_state(device),
+                           "numpy": _tb_rng.bit_generator.state}
+            rank_random_states = [None] * world_size
+            if world_size > 1:
+                dist.all_gather_object(rank_random_states, local_state)
+            else:
+                rank_random_states[0] = local_state
         if not is_main:
             return
         _ckpt_meta = {
             "step": _step,
+            "retention_objective": args.retention_objective,
+            "retention_cost": args.retention_cost,
+            "reference_manifest_sha256": reference_cache.manifest_sha256 if reference_cache else None,
             "gate_layer": args.gate_layer,
+            "seed": args.seed,
             "phase2_len_list": args.phase2_len_list,
             "phase2_bucket_lists": args.phase2_bucket_lists,
             "length_buckets": getattr(args, "length_buckets", None),
@@ -4114,6 +4183,7 @@ def train(args):
             wandb_run_id=(_wandb_run.id if _wandb_run is not None else None),
             args=args,
             swa_adapter_sd=swa_adapter_sd,
+            rank_random_states=rank_random_states,
             no_compress_per_group=_no_compress_per_group,
             no_compress_per_ds=_no_compress_per_ds,
         )
@@ -4496,7 +4566,7 @@ def train(args):
                 sample = _sample_train(step)
                 for _ in range(64):
                     n_art = sample["article_end"] - sample["article_start"]
-                    if n_art > 0 and sample["n_ans"] > 0 \
+                    if (n_art > 0 or args.gate_selection == "nonnegative") and sample["n_ans"] > 0 \
                             and len(sample["full_ids"]) <= _batch_seq_cap:
                         break
                     sample = _sample_train(step)
@@ -4526,7 +4596,38 @@ def train(args):
 
             try:
                 gate.train()
-                if getattr(args, "use_packed_sequences", False):
+                if args.gate_selection == "nonnegative":
+                    if reference_cache is not None:
+                        batch_data = [reference_cache.replace_answer(item) for item in batch_data]
+                    if args.retention_objective == "disarm":
+                        from tokengate.e2e_gate.train.discrete_selection import backward_discrete_batch
+                        cost = args.retention_cost * min(
+                            1.0, (step + 1) / max(1, args.retention_warmup_steps))
+                        dynamic_metrics = backward_discrete_batch(
+                            model, gate, batch_data, args.gate_layer,
+                            generator=None, retention_cost=cost, grad_accum=args.grad_accum)
+                        dynamic_metrics["retention_cost"] = cost
+                    else:
+                        from tokengate.e2e_gate.train.verified_selection import backward_verified_batch
+                        dynamic_metrics = backward_verified_batch(
+                            model, gate, tokenizer, batch_data, args.gate_layer,
+                            rng=rng, max_new_tokens=args.max_gen_tokens,
+                            selection_loss_weight=args.selection_loss_weight,
+                            lora_start_layer=lora_start_layer, grad_accum=args.grad_accum,
+                            frozen_reference=reference_cache is not None,
+                            balanced=args.retention_objective == "verified_balanced")
+                    n_valid = len(batch_data)
+                    K_list_step = []  # automatic retention has no common K list
+                    batch_loss = torch.tensor(dynamic_metrics["loss"] * n_valid, device=device)
+                    batch_loss_letter = batch_loss_eos = 0.0
+                    _mk_detach_done = True
+                    logits = loss_mask = padding_mask = None
+                    _gate_inner._kept_counts = [dynamic_metrics["predicted_count"]] * n_valid
+                    _gate_inner._n_art_counts = [it["article_end"] - it["article_start"]
+                                               for it in batch_data]
+                    if is_main and _do_stats:
+                        print(f"[dynamic] step={step} {dynamic_metrics}", flush=True)
+                elif getattr(args, "use_packed_sequences", False):
                     # Pack the per-step batch into packed element(s) with
                     # segment-causal attention.  Numerically equivalent to the
                     # padded batched path (argmax-match verified); eliminates
@@ -4814,6 +4915,8 @@ def train(args):
                     max(1, min(item["K"], item["article_end"] - item["article_start"]))
                     for item in batch_data
                 ) / len(batch_data)
+                if args.gate_selection == "nonnegative":
+                    avg_K_sampled = avg_K_clamped = dynamic_metrics["predicted_count"]
                 avg_n_art = sum(item["article_end"] - item["article_start"] for item in batch_data) / len(batch_data)
                 # Threshold-mode kept-count diagnostics (accumulator populated by
                 # _accumulate_gate_sparsity).  These mirror avg_K_clamped but
@@ -4835,6 +4938,10 @@ def train(args):
                 _last_batch_data = batch_data
                 
             except (torch.cuda.OutOfMemoryError, RuntimeError) as _oom_err:
+                if args.gate_selection == "nonnegative":
+                    # Verified training must process every sampled input.
+                    # Preserve the failure instead of silently skipping its update.
+                    raise
                 # See single-sample handler for the rationale: FlexAttention
                 # kernel-launch driver OOMs surface as plain RuntimeError, not
                 # torch.cuda.OutOfMemoryError, so we widen the catch.  Re-raise
@@ -4912,6 +5019,12 @@ def train(args):
                     if _lora_enabled:
                         _sync_params.extend(lora_params)
 
+                    if args.gate_selection == "nonnegative":
+                        # Empty spans can leave parameters unused on one rank.
+                        # Every rank must reduce the same ordered gradient buffers.
+                        for parameter in _sync_params:
+                            if parameter.requires_grad and parameter.grad is None:
+                                parameter.grad = torch.zeros_like(parameter)
                     _grads = [p.grad for p in _sync_params if p.grad is not None]
                     if _grads:
                         # Flatten into a single contiguous buffer for one NCCL
@@ -5044,6 +5157,11 @@ def train(args):
             # skipped step instead of an unrecoverable NaN model.
             if not bool(torch.isfinite(_grad_norm_t)):
                 optimizer.zero_grad(set_to_none=True)
+                if args.gate_selection == "nonnegative":
+                    raise FloatingPointError(
+                        f"DynamicTokenGate received non-finite gradients at step={step}; "
+                        "stopping without skipping the training example."
+                    )
                 _nonfinite_grad_skips += 1
                 if is_main and (_nonfinite_grad_skips <= 20
                                 or _nonfinite_grad_skips % 50 == 0):
@@ -5305,6 +5423,8 @@ def train(args):
                                   if _last_batch_data else 0.0)
                     log_dict = {
                         "train/loss": logged_loss,
+                        **({f"train/dynamic/{key}": value for key, value in dynamic_metrics.items()}
+                           if args.gate_selection == "nonnegative" else {}),
                         **({"train/phase1_len": _p12_len_log["p1"],
                             "train/phase2_len_mean": _p12_len_log["p2_mean"],
                             "train/phase2_len_min": _p12_len_log["p2_min"],
@@ -5539,6 +5659,10 @@ def train(args):
         # output dir (dir name doesn't encode frac_max_k or profile flags).
         final_path = os.path.join(args.output_dir, "gate_final.pt")
         save_gate(gate, final_path, metadata={
+            "seed": args.seed,
+            "retention_objective": args.retention_objective,
+            "retention_cost": args.retention_cost,
+            "reference_manifest_sha256": reference_cache.manifest_sha256 if reference_cache else None,
             "step": step,
             "gate_layer": args.gate_layer,
             "phase2_len_list": args.phase2_len_list,
@@ -5548,6 +5672,8 @@ def train(args):
             "task": args.task,
             "dataset": args.dataset,
             "train_samples": len(tokenized_train),
+            "training_wall_seconds": elapsed,
+            "training_gpu_hours": elapsed * world_size / 3600,
             "adapter_type": args.adapter_type if _lora_enabled else None,
             "lora_layer_ids": lora_layer_ids if _lora_enabled else None,
             "lora_rank": args.lora_rank if (_lora_enabled and args.adapter_type == "lora") else None,
@@ -5699,6 +5825,7 @@ def train(args):
             if swa_gate is not None:
                 swa_final_path = os.path.join(args.output_dir, "swa_gate_final.pt")
                 save_gate(swa_gate, swa_final_path, metadata={
+                    "seed": args.seed,
                     "step": step,
                     "swa_n": swa_n,
                     "gate_layer": args.gate_layer,
@@ -5981,6 +6108,41 @@ def _save_curves(
 
 
 # ── CLI ───────────────────────────────────────────────────────────────────────
+
+def _validate_dynamic_args(args):
+    """Reject options that would bypass verified selection or change its labels."""
+    if args.retention_cutoff and (args.separate_retention_readout or not args.reference_cache or args.retention_objective != "verified"):
+        raise ValueError("cutoff requires verified frozen references and no separate token readout")
+    if args.separate_retention_readout and not args.reference_cache:
+        raise ValueError("separate retention requires frozen reference supervision")
+    if args.retention_objective != "verified" or args.reference_cache:
+        if args.gate_selection != "nonnegative":
+            raise ValueError("retention objectives require --gate-selection nonnegative")
+        if not args.reference_cache or not args.resume_gate or not args.resume_lora:
+            raise ValueError("frozen-reference training requires --reference-cache, --resume-gate and --resume-lora")
+        if args.lora_rank <= 0 or args.adapter_type != "lora":
+            raise ValueError("frozen-reference training requires a frozen backbone and its paired LoRA adapter")
+    if not math.isfinite(args.retention_cost) or args.retention_cost < 0 or args.retention_warmup_steps < 0:
+        raise ValueError("retention cost and warmup must be nonnegative and finite")
+    if args.retention_cost and args.retention_objective != "disarm":
+        raise ValueError("--retention-cost requires --retention-objective disarm")
+    if args.gate_selection != "nonnegative":
+        return
+    conflicts = [name for name in (
+        "phase2_loguniform", "phase2_len_list", "phase2_bucket_lists", "k_eval",
+        "tau_eval", "sparsity_lambda", "random_topk", "use_packed_sequences",
+        "pack_phase2_max_tokens", "compile_phase2", "gate_full_eval_freq",
+    ) if getattr(args, name, None)]
+    if conflicts:
+        raise ValueError("nonnegative selection conflicts with " + ", ".join(conflicts))
+    if (args.tau != 0.5 or not math.isfinite(args.selection_loss_weight)
+            or args.selection_loss_weight <= 0):
+        raise ValueError("nonnegative selection uses a fixed zero boundary and positive loss weight")
+    if args.attn_backends != "flex":
+        raise ValueError("verified training currently requires --attn-backends flex")
+    if args.grad_checkpoint:
+        raise ValueError("verified training currently requires gradient checkpointing disabled")
+
 
 def build_parser() -> argparse.ArgumentParser:
     """The trainer's full CLI. Exposed so tokengate.trainer (the Python
@@ -6447,13 +6609,29 @@ def build_parser() -> argparse.ArgumentParser:
                              "context'.  Requires LoRA (--lora-rank > 0) as the trainable "
                              "param source.")
     parser.add_argument("--gate-selection", type=str, default="topk",
-                        choices=["topk", "threshold"],
+                        choices=["topk", "threshold", "nonnegative"],
                         help="Article-token selection mode.  'topk' (default) preserves "
                              "the prior fixed-K behaviour.  'threshold' keeps every "
                              "article token whose sigmoid(b) > --tau, producing a "
                              "sample-dependent kept count.  Combine with "
                              "--sparsity-lambda to drive the gate to aggressively drop "
-                             "irrelevant tokens.")
+                             "irrelevant tokens. Nonnegative selection uses raw scores "
+                             "and verified candidate supervision, without a K source.")
+    parser.add_argument("--selection-loss-weight", type=float, default=1.0,
+                        help="Binary keep/remove loss weight for nonnegative selection.")
+    parser.add_argument("--separate-retention-readout", action="store_true",
+                        help="Freeze released attention and train a scalar retention readout on shared features.")
+    parser.add_argument("--retention-cutoff", choices=["global", "adaptive"], default=None,
+                        help="Train a global or prompt-dependent cutoff over the frozen released ranking.")
+    parser.add_argument("--retention-objective", default="verified",
+                        choices=["verified", "verified_balanced", "disarm"],
+                        help="Training objective for automatic retention.")
+    parser.add_argument("--reference-cache", default=None,
+                        help="Verified frozen-response directory; freezes all parameters except the scoring network.")
+    parser.add_argument("--retention-cost", type=float, default=0.0,
+                        help="DisARM coefficient per expected retained token.")
+    parser.add_argument("--retention-warmup-steps", type=int, default=100,
+                        help="Updates over which to ramp the retained-token cost.")
     parser.add_argument("--tau", type=float, default=0.5,
                         help="Threshold for --gate-selection=threshold (and the default "
                              "tau at inference unless overridden).  Article token j is "
@@ -6517,6 +6695,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main():
     parser = build_parser()
     args = parser.parse_args()
+    _validate_dynamic_args(args)
     if args.attn_backends == "fa2":
         # Fail at startup, not at the first attention call: the fa2 training
         # step (and packed Phase 2) has no runtime fallback, unlike inference.
