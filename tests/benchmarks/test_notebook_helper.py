@@ -18,6 +18,28 @@ def helpers():
     return run_path("examples/inference-vllm-helper.py")
 
 
+@pytest.mark.parametrize("agreement", [None, True, False])
+def test_answer_table_distinguishes_unchecked_from_disagreement(
+    helpers, tmp_path, capsys, agreement
+):
+    (tmp_path / "measurements.jsonl").write_text("")
+    (tmp_path / "inputs.json").write_text(json.dumps({"config": {"name": "Qwen"}}))
+    (tmp_path / "validation.json").write_text(json.dumps({
+        "cross_engine_token_agreement": agreement,
+        "kernel_token_agreement": None,
+    }))
+
+    helpers["show_answers"]([tmp_path], "example", ["vllm_tiled", "vllm_base"])
+    output = capsys.readouterr().out
+    if agreement is None:
+        assert "original versus Triton" not in output
+        assert "Generated tokens differ" not in output
+    elif agreement:
+        assert "Generated tokens match at every tested budget" in output
+    else:
+        assert "Generated tokens differ for at least one tested budget" in output
+
+
 @pytest.fixture
 def launch(tmp_path):
     config = tmp_path / "qwen.yaml"
