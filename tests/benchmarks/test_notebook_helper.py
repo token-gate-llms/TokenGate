@@ -608,6 +608,48 @@ def notebook_cells():
     return {cell["id"]: "".join(cell["source"]) for cell in notebook["cells"]}
 
 
+@pytest.mark.parametrize("exists,head_matches", [(False, True), (True, True), (True, False)])
+def test_colab_bootstrap_requires_the_release_checkout(
+    notebook_cells, monkeypatch, exists, head_matches
+):
+    import importlib.util
+
+    root = Path("/content/TokenGate-v0.2.0")
+    original_exists = Path.exists
+    original_is_file = Path.is_file
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: SimpleNamespace())
+    monkeypatch.setattr(Path, "exists", lambda p: exists if p == root else original_exists(p))
+    monkeypatch.setattr(
+        Path, "is_file",
+        lambda p: True if p == root / "examples/inference-vllm-helper.py" else original_is_file(p),
+    )
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        if "rev-parse" in command:
+            head = "release" if head_matches else "different-commit"
+            return SimpleNamespace(stdout=f"{head}\nrelease\n", returncode=0)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    # Execute the real checkout logic before loading helpers or installing packages.
+    bootstrap = notebook_cells["c82ae4a8"].split("\nos.chdir(ROOT)", 1)[0]
+    namespace = {}
+    if head_matches:
+        exec(bootstrap, namespace)
+        assert namespace["ROOT"] == root
+    else:
+        with pytest.raises(RuntimeError, match="is not at v0.2.0"):
+            exec(bootstrap, namespace)
+    clones = [command for command in calls if "clone" in command]
+    assert len(clones) == int(not exists)
+    if clones:
+        assert clones[0][clones[0].index("--branch") + 1] == "v0.2.0"
+    assert calls[-1][-2:] == ["HEAD", "refs/tags/v0.2.0^{commit}"]
+    assert all(command[0] == "git" for command in calls)
+
+
 def test_notebook_animation_stays_inline_without_a_giant_markdown_link():
     import base64
     import hashlib
