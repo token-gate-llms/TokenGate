@@ -11,6 +11,13 @@
 <a href="#-reproducing-results">Reproducing results</a>
 </p>
 
+**New in v0.2.0**
+
+Serve the released Qwen3-1.7B and Qwen3.5-2B TokenGate
+checkpoints with continuous batching and tiled prefill in our vLLM fork.
+Start with the [vLLM setup and inference example](docs/vllm.md), or explore
+the [benchmark notebook](examples/inference-vllm.ipynb).
+
 
 ## ⚡ What is TokenGate?
 
@@ -22,6 +29,9 @@ TokenGate is **a drop-in neural network component that extends existing trained 
 <p align="center"><img src="assets/results_figure.png" width="70%" alt="TokenGate headline results: up to 11.3× faster TTFT and 3.4× lower peak memory at matched accuracy"></p>
 
 ## 📦 Installation
+
+For vLLM serving, follow the [vLLM setup](docs/vllm.md). The installation
+below supports the TokenGate inference and training APIs.
 
 ```bash
 uv venv && uv pip install -e .     # Python ≥ 3.10, CUDA PyTorch ≥ 2.9; ".[train]" for training
@@ -35,7 +45,19 @@ back automatically with a warning; training asks for an explicit
 
 ## 🚀 Quick start
 
-### Inference
+### Inference with vLLM
+
+To answer a question about a long document, follow the
+[setup and inference example](docs/vllm.md). It includes the commands to
+clone our vLLM fork at the tested revision, download the model and its trained
+gate and adapter, and run one inference with tiled prefill.
+
+The [notebook](examples/inference-vllm.ipynb), also available in
+[Colab](https://colab.research.google.com/github/token-gate-llms/TokenGate/blob/v0.2.0/examples/inference-vllm.ipynb), supports both Qwen3-1.7B and
+Qwen3.5-2B, with model comparisons, retention budgets, and optional accuracy
+and serving benchmarks. It installs the pinned vLLM fork automatically.
+
+### Inference with the TokenGate API
 
 If you're already familiar with 🤗 transformers (`from_pretrained` /
 `apply_chat_template` / `generate`), getting started with TokenGate will be a
