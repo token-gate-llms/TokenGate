@@ -11,6 +11,13 @@
 <a href="#-reproducing-results">Reproducing results</a>
 </p>
 
+**New in v0.2.0**
+
+Serve the released Qwen3-1.7B and Qwen3.5-2B TokenGate
+checkpoints with continuous batching and tiled prefill in our vLLM fork.
+Start with the [vLLM setup and inference example](docs/vllm.md), or explore
+the [benchmark notebook](examples/inference-vllm.ipynb).
+
 
 ## ⚡ What is TokenGate?
 
@@ -22,6 +29,9 @@ TokenGate is **a drop-in neural network component that extends existing trained 
 <p align="center"><img src="assets/results_figure.png" width="70%" alt="TokenGate headline results: up to 11.3× faster TTFT and 3.4× lower peak memory at matched accuracy"></p>
 
 ## 📦 Installation
+
+For vLLM serving, follow the [vLLM setup](docs/vllm.md). The installation
+below supports the TokenGate inference and training APIs.
 
 ```bash
 uv venv && uv pip install -e .     # Python ≥ 3.10, CUDA PyTorch ≥ 2.9; ".[train]" for training
@@ -35,7 +45,19 @@ back automatically with a warning; training asks for an explicit
 
 ## 🚀 Quick start
 
-### Inference
+### Inference with vLLM
+
+To answer a question about a long document, follow the
+[setup and inference example](docs/vllm.md). It includes the commands to
+clone our vLLM fork at the tested revision, download the model and its trained
+gate and adapter, and run one inference with tiled prefill.
+
+The [notebook](examples/inference-vllm.ipynb), also available in
+[Colab](https://colab.research.google.com/github/token-gate-llms/TokenGate/blob/v0.2.0/examples/inference-vllm.ipynb), supports both Qwen3-1.7B and
+Qwen3.5-2B, with model comparisons, retention budgets, and optional accuracy
+and serving benchmarks. It installs the pinned vLLM fork automatically.
+
+### Inference with the TokenGate API
 
 If you're already familiar with 🤗 transformers (`from_pretrained` /
 `apply_chat_template` / `generate`), getting started with TokenGate will be a
@@ -229,6 +251,46 @@ set above plus `liana313/tokengate-2wikimqa-qwen3-1.7b`,
 `liana313/tokengate-multinews-qwen3-1.7b`, and the hybrid-attention
 `liana313/tokengate-niah-qwen3.5-2b` — each repo holds the exact gate+LoRA
 checkpoint the paper's benchmarks used.
+
+### Batched inference with vLLM
+
+`benchmarks/run_vllm_benchmark.py` compares the original TokenGate implementation,
+TokenGate in vLLM, and the base model in vLLM. The
+[inference notebook](examples/inference-vllm.ipynb) installs the published
+TokenGate vLLM fork at a pinned revision. Section 6 prepares all 184 held-out
+examples and runs both models at K=2048/All and B/C=1/2/4/8/16, including finite
+accuracy passes and 60-second sustained measurements. It creates new results
+by default and does not require a downloaded results directory.
+
+For a small static-batching check on the **five bundled examples**, use the
+notebook's vLLM checkout and its environment's Python interpreter:
+
+```bash
+.venv/bin/python -m benchmarks.run_vllm_benchmark \
+  --config benchmarks/configs/vllm_niah_qwen3.yaml --k 2048 \
+  --vllm-source /path/to/vllm --vllm-python /path/to/vllm/.venv/bin/python \
+  --engines original vllm_tiled vllm_base \
+  --mode static --batch-size 4 --warmups 1 --repeats 3 \
+  --output results/batching-qwen3-b4
+```
+
+The bundled config's `samples` file contains only those five examples;
+`--split test` alone does not expand it to the full held-out pool. Use the
+notebook's prepared configurations for the full evaluation.
+
+Static batching submits a group of requests together and waits for the group to
+finish. With `--mode continuous`, a completed request is replaced immediately,
+up to `--batch-size` concurrent requests; this mode supports the vLLM engines.
+K still controls retained tokens per input, independently of batch size.
+
+The default comparison uses matched eager execution settings. Run the base model
+separately with `--base-settings normal` to measure vLLM's default compilation and
+scheduling features; prefix caching stays disabled in both comparisons.
+For sustained throughput, add `--duration 60 --ramp-up 5` in continuous mode.
+Keep a finite test pass for accuracy: repeated load does not add test examples.
+Throughput includes submission gaps and uses elapsed wall time, with ramp-up
+and draining excluded only for sustained windows. Saved request timelines,
+scheduled batch sizes, and memory statistics make the measurement auditable.
 
 ### Training the TokenGate model
 
