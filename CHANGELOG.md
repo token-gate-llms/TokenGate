@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.2.0 (unreleased)
+## v0.2.0 (2026-12-09)
 
 TokenGate v0.2.0 brings learned context selection to vLLM for the released
 Qwen3-1.7B and Qwen3.5-2B checkpoints.
