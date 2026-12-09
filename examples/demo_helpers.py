@@ -498,8 +498,11 @@ def release_niah_config_kwargs(repo_root: str | Path, base_model: str,
     if base_model not in ("Qwen/Qwen3-1.7B", "Qwen/Qwen3.5-2B"):
         raise ValueError(f"no released NIAH recipe for {base_model}")
     return dict(
-        base_model=base_model, gate_layer=1, output_dir=str(output_dir),
-        learning_rate=1e-4, epochs=20, max_steps=(3000 if base_model.endswith("1.7B") else 18000),
+        # Qwen3-1.7B releases the layer-1 gate (step 3000); Qwen3.5-2B releases
+        # the layer-3 gate (step 1800, its first full-attention layer).
+        base_model=base_model, gate_layer=(1 if base_model.endswith("1.7B") else 3),
+        output_dir=str(output_dir),
+        learning_rate=1e-4, epochs=20, max_steps=(3000 if base_model.endswith("1.7B") else 1800),
         k_eval=[2000], lora_rank=16, lora_alpha=32, lora_lr=1e-4,
         lora_targets=["q_proj", "v_proj"],
         num_gpus=num_gpus, batch_size=1, grad_accum=1,
