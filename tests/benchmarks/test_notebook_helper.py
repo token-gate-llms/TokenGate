@@ -18,6 +18,28 @@ def helpers():
     return run_path("examples/inference-vllm-helper.py")
 
 
+@pytest.mark.parametrize("agreement", [None, True, False])
+def test_answer_table_distinguishes_unchecked_from_disagreement(
+    helpers, tmp_path, capsys, agreement
+):
+    (tmp_path / "measurements.jsonl").write_text("")
+    (tmp_path / "inputs.json").write_text(json.dumps({"config": {"name": "Qwen"}}))
+    (tmp_path / "validation.json").write_text(json.dumps({
+        "cross_engine_token_agreement": agreement,
+        "kernel_token_agreement": None,
+    }))
+
+    helpers["show_answers"]([tmp_path], "example", ["vllm_tiled", "vllm_base"])
+    output = capsys.readouterr().out
+    if agreement is None:
+        assert "original versus Triton" not in output
+        assert "Generated tokens differ" not in output
+    elif agreement:
+        assert "Generated tokens match at every tested budget" in output
+    else:
+        assert "Generated tokens differ for at least one tested budget" in output
+
+
 @pytest.fixture
 def launch(tmp_path):
     config = tmp_path / "qwen.yaml"
@@ -580,25 +602,247 @@ def test_batching_replay_requires_explicit_available_selection(
     assert helpers["saved_batching_runs"]() == ([Path("saved").resolve()], None)
 
 
-@pytest.mark.parametrize("replay_batching", [False, True])
-def test_notebook_prepares_runtime_when_batching_needs_inference(
-    helpers, monkeypatch, replay_batching
-):
+@pytest.fixture(scope="module")
+def notebook_cells():
+    notebook = json.loads(Path("examples/inference-vllm.ipynb").read_text())
+    return {cell["id"]: "".join(cell["source"]) for cell in notebook["cells"]}
+
+
+def test_notebook_animation_stays_inline_without_a_giant_markdown_link():
+    import base64
+    import hashlib
+    from html.parser import HTMLParser
+
+    notebook = json.loads(Path("examples/inference-vllm.ipynb").read_text())
+    for cell in notebook["cells"]:
+        source = "".join(cell["source"])
+        assert max(map(len, source.splitlines()), default=0) < 2048
+    animation = next(c for c in notebook["cells"] if c["id"] == "tokengate-prefill-animation")
+    assert animation["cell_type"] == "markdown"
+    assert "cellView" not in animation["metadata"]
+    source = "".join(animation["source"])
+    assert source.startswith("<div>\n") and source.endswith("</div>\n")
+    assert "![" not in source
+    images = []
+
+    class ImageParser(HTMLParser):
+        def handle_starttag(self, tag, attrs):
+            if tag == "img":
+                images.append(dict(attrs))
+
+    ImageParser().feed(source)
+    assert len(images) == 1
+    assert images[0]["alt"] and images[0]["width"] == "100%"
+    url = images[0]["src"].replace("\n", "")
+    prefix = "data:image/gif;base64,"
+    assert url.startswith(prefix)
+    gif = base64.b64decode(url[len(prefix):], validate=True)
+    assert len(gif) == 6590766
+    assert hashlib.sha256(gif).hexdigest() == "60e0aed3dde449c40e52bffca3c72c66755f30fd097fa5cfc529eb88111e16ae"
+
+
+@pytest.mark.parametrize("cell_id,expected_hash", [
+    ("saved-latency-accuracy-plot", "fcafc29771f8437bfc5b9c95a543a19ddae5dd3127fa62b7b93b5c7e7bce0585"),
+    ("saved-batching-plot", "76774545e68840d5ce664febe6441b39f184de249ff45745a4aeb858e307f504"),
+])
+def test_reference_plots_survive_clearing_execution_outputs(cell_id, expected_hash):
+    import base64
+    import hashlib
+    from html.parser import HTMLParser
+
+    notebook = json.loads(Path("examples/inference-vllm.ipynb").read_text())
+    for cell in notebook["cells"]:
+        if cell["cell_type"] == "code":
+            cell["outputs"] = []
+    plot = next(c for c in notebook["cells"] if c["id"] == cell_id)
+    assert plot["cell_type"] == "markdown"
+    assert "cellView" not in plot["metadata"]
+    source = "".join(plot["source"])
+    assert "Saved A100 80 GB results" in source
+    assert max(map(len, source.splitlines())) <= 1024
+    images = []
+
+    class ImageParser(HTMLParser):
+        def handle_starttag(self, tag, attrs):
+            if tag == "img":
+                images.append(dict(attrs))
+
+    ImageParser().feed(source)
+    assert len(images) == 1 and images[0]["alt"]
+    url = images[0]["src"].replace("\n", "")
+    prefix = "data:image/png;base64,"
+    assert url.startswith(prefix)
+    png = base64.b64decode(url[len(prefix):], validate=True)
+    assert png.startswith(b"\x89PNG\r\n\x1a\n")
+    assert hashlib.sha256(png).hexdigest() == expected_hash
+
+
+def execute_form(source, namespace, **values):
+    """Apply form selections as Colab does, then execute the actual cell."""
+    import ast
+
+    tree = ast.parse(source)
+    for statement in tree.body:
+        if isinstance(statement, ast.Assign) and len(statement.targets) == 1:
+            target = statement.targets[0]
+            if isinstance(target, ast.Name) and target.id in values:
+                statement.value = ast.Constant(values.pop(target.id))
+    assert not values, f"Unknown form controls {values}"
+    exec(compile(ast.fix_missing_locations(tree), "<notebook form>", "exec"), namespace)
+
+
+@pytest.fixture
+def notebook_setup(helpers, monkeypatch, tmp_path, notebook_cells):
+    import importlib.util
     import runpy
 
-    notebook_path = Path("examples/inference-vllm.ipynb")
-    if not notebook_path.is_file():
-        pytest.skip("Notebook integration runs once the notebook PR is present")
-    setup_calls = []
-    monkeypatch.setenv("TOKEN_GATE_SAVED_RUNS", '["saved-single"]')
-    monkeypatch.setenv("TOKEN_GATE_TEST_RUNS", '["saved-test"]')
+    saved = []
+    for name in ("Qwen3-1.7B", "Qwen3.5-2B"):
+        directory = tmp_path / name
+        directory.mkdir()
+        (directory / "manifest.json").write_text(json.dumps({"config": {"name": name}}))
+        saved.append(str(directory))
+    monkeypatch.setenv("TOKEN_GATE_SAVED_RUNS", json.dumps(saved))
+    monkeypatch.delenv("TOKEN_GATE_TEST_RUNS", raising=False)
+    monkeypatch.delenv("TOKEN_GATE_BATCH_RUNS", raising=False)
     monkeypatch.delenv("TOKEN_GATE_BATCH_SELECTION", raising=False)
-    monkeypatch.setenv("TOKEN_GATE_BATCH_RUNS", '["saved-batch"]' if replay_batching else '[]')
-    monkeypatch.setitem(helpers, "prepare_vllm_runtime", lambda *args: setup_calls.append(args) or {})
     monkeypatch.setattr(runpy, "run_path", lambda path: helpers)
-    notebook = json.loads(notebook_path.read_text())
-    code = next(c for c in notebook["cells"] if c["cell_type"] == "code")
-    namespace = {}
-    exec("".join(code["source"]), namespace)
-    assert bool(setup_calls) == (not replay_batching)
-    assert bool(namespace["BATCH_RUNS"]) == replay_batching
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: None)
+
+    def forbid_subprocess(*args, **kwargs):
+        pytest.fail("Replay or disabled evaluations must not install packages or launch inference")
+
+    monkeypatch.setattr(subprocess, "run", forbid_subprocess)
+
+    def setup(**controls):
+        namespace = {}
+        execute_form(notebook_cells["colab-comparison-controls"], namespace, **controls)
+        exec(notebook_cells["c82ae4a8"], namespace)
+        namespace["OUTPUT"] = tmp_path / "new-results"
+        return namespace
+
+    return setup
+
+
+@pytest.mark.parametrize("replay_batching", [False, True])
+def test_notebook_replay_and_disabled_benchmarks_need_no_gpu(
+    helpers, notebook_setup, notebook_cells, monkeypatch, replay_batching
+):
+    namespace = notebook_setup()
+    namespace["BATCH_RUNS"] = namespace["SAVED_RUNS"] if replay_batching else []
+    displays = []
+    monkeypatch.setitem(helpers, "show_batching_results", lambda *args, **kw: displays.append(args))
+    for cell_id in ("753e3b9b", "fc9b7fff", "297ce14c", "batching-results"):
+        exec(notebook_cells[cell_id], namespace)
+    assert not namespace["test_runs"]
+    assert bool(displays) == replay_batching
+    assert "vllm_python" not in namespace["RUNTIME"]
+
+
+@pytest.mark.parametrize("controls,models,engines,budgets", [
+    ({}, ["Qwen3-1.7B"], ["vllm_tiled", "vllm_base"], [64, 2048]),
+    ({"MODEL": "Qwen3.5-2B", "COMPARISON": "Paged and tiled prefill", "RETENTION_BUDGET": "512"},
+     ["Qwen3.5-2B"], ["vllm", "vllm_tiled", "vllm_base"], [512]),
+    ({"MODEL": "Both models", "COMPARISON": "All implementations", "RETENTION_BUDGET": "Full sweep"},
+     ["Qwen3-1.7B", "Qwen3.5-2B"], ["original", "vllm", "vllm_tiled", "vllm_base", "vllm_base_triton"],
+     [64, 512, 2048, 4096, 8192]),
+])
+def test_notebook_dropdowns_reach_the_runner(
+    helpers, notebook_setup, notebook_cells, monkeypatch, controls, models, engines, budgets
+):
+    namespace = notebook_setup(**controls)
+    calls = []
+    monkeypatch.setitem(helpers, "run_benchmarks", lambda *args, **kw: calls.append((args, kw)) or [])
+    exec(notebook_cells["a26f141f"], namespace)
+    (configs, _), options = calls.pop()
+    assert [yaml.safe_load(path.read_text())["name"] for path in configs] == models
+    assert [path.name for path in options["saved_runs"]] == models
+    assert options["engines"] == engines
+    assert options["budgets"] == budgets
+    assert options["n"] == 1
+
+
+def test_notebook_opt_in_batching_prepares_runtime_and_uses_controls(
+    helpers, notebook_setup, notebook_cells, monkeypatch
+):
+    namespace = notebook_setup()
+    exec(notebook_cells["753e3b9b"], namespace)
+    prepared, launches, displays = [], [], []
+    namespace["ensure_runtime"] = lambda **kw: prepared.append(kw)
+    monkeypatch.setitem(helpers, "run_batching_benchmarks", lambda *args, **kw: launches.append(kw) or ["new-run"])
+    monkeypatch.setitem(helpers, "show_batching_results", lambda *args, **kw: displays.append((args, kw)))
+    execute_form(notebook_cells["batching-results"], namespace,
+                 RUN_BATCHING=True, BATCH_BUDGET="512", MAX_BATCH_SIZE="4")
+    assert prepared == [{"require_reference": True}]
+    assert launches[0]["budget"] == 512
+    assert launches[0]["sizes"] == (1, 2, 4)
+    assert displays[0][0][0] == ["new-run"]
+    assert displays[0][1]["budget"] == 512
+    assert namespace["BATCH_RUNS"] == []  # New runs do not become an implicit replay.
+
+
+def test_notebook_accuracy_replay_creates_new_figure_directory(
+    helpers, notebook_setup, notebook_cells, monkeypatch
+):
+    namespace = notebook_setup()
+    namespace["TEST_SAVED_RUNS"] = namespace["SAVED_RUNS"]
+    monkeypatch.setitem(helpers, "run_benchmarks", lambda *args, **kw: kw["saved_runs"])
+    monkeypatch.setitem(helpers, "load_tradeoff", lambda *args: "loaded-results")
+    displayed = []
+
+    def show_results(table, configs, engines, output):
+        assert table == "loaded-results"
+        assert output.is_dir()
+        assert engines == namespace["ALL_ENGINES"]
+        displayed.append(output)
+
+    monkeypatch.setitem(helpers, "show_test_results", show_results)
+    monkeypatch.setitem(helpers, "show_comparison", lambda *args: None)
+    for cell_id in ("753e3b9b", "fc9b7fff", "297ce14c"):
+        exec(notebook_cells[cell_id], namespace)
+    assert displayed == [namespace["OUTPUT"] / "heldout"]
+
+
+def test_notebook_bootstrap_isolates_python_and_builds_reference_only_on_request(
+    notebook_setup, monkeypatch, tmp_path
+):
+    import shutil
+
+    namespace = notebook_setup()
+    namespace["ROOT"] = tmp_path
+    namespace["ORIGINAL_PYTHON"] = str(tmp_path / ".venv-notebook/bin/python")
+    namespace["RUNTIME"] = {"gpu": "2", "original_python": namespace["ORIGINAL_PYTHON"]}
+    namespace["GPU"] = "2"
+    build = tmp_path / "kernels/fa2bias/build.py"
+    build.parent.mkdir(parents=True)
+    build.write_text('flags = ["-std=c++17"]\n')
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(shutil, "which", lambda name: f"/bin/{name}")
+    monkeypatch.setenv("FA2BIAS_SITE", str(tmp_path / "fa2bias"))
+    commands = []
+
+    def run(command, **kwargs):
+        commands.append((command, kwargs))
+        if len(command) > 2 and "prepare_vllm_runtime" in command[2]:
+            Path(command[-1]).write_text(json.dumps({
+                "vllm_source": str(tmp_path / "vllm"),
+                "vllm_python": str(tmp_path / "vllm-env/bin/python"),
+            }))
+        return SimpleNamespace(returncode=1 if kwargs.get("capture_output") else 0)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    namespace["ensure_runtime"]()
+    python = namespace["ORIGINAL_PYTHON"]
+    assert commands[0][0][:5] == ["/bin/uv", "venv", "--python", "3.12", "--seed"]
+    installs = [cmd for cmd, _ in commands if "install" in cmd]
+    assert len(installs) == 1 and installs[0][installs[0].index("--python") + 1] == python
+    assert "torch==2.14.0" in installs[0] and "transformers==5.22.1" in installs[0]
+    assert commands[2][1]["env"]["CUDA_VISIBLE_DEVICES"] == "2"
+    assert commands[-1][0][0] == python
+    assert namespace["VLLM_REVISION"] in commands[-1][0]
+    assert "c++17" in build.read_text()
+    commands.clear()
+    namespace["ensure_runtime"](require_reference=True)
+    assert len(commands) == 3  # Probe, build, and verify; no second environment setup.
+    assert commands[1][0] == [python, str(build)]
+    assert "c++20" in build.read_text()

@@ -431,12 +431,13 @@ def show_answers(runs: list[Path], sample_id: str, engines: list[str]) -> None:
     for run in runs:
         validation = json.loads((run / "validation.json").read_text())
         model = json.loads((run / "inputs.json").read_text())["config"]["name"]
-        agreement = (
-            "Generated tokens match at every tested budget."
-            if validation["cross_engine_token_agreement"]
-            else "Generated tokens differ for at least one tested budget."
-        )
-        console.print(f"{model}, original versus Triton: {agreement}")
+        if validation.get("cross_engine_token_agreement") is not None:
+            agreement = (
+                "Generated tokens match at every tested budget."
+                if validation["cross_engine_token_agreement"]
+                else "Generated tokens differ for at least one tested budget."
+            )
+            console.print(f"{model}, original versus Triton: {agreement}")
         if validation.get("kernel_token_agreement") is not None:
             agreement = "match" if validation["kernel_token_agreement"] else "differ"
             console.print(
