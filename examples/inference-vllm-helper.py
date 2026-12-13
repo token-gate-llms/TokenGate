@@ -3,12 +3,11 @@
 Use the existing benchmark runner for inference and the NIAH generator for the
 held-out examples. Display hardware, answers, and aggregate measurements with
 Rich, keeping timing repeats separate from accuracy sample counts. Export
-latency figures with retrieval outcomes as PNG, PDF, and SVG.
+static and continuous batching figures as PNG, PDF, and SVG.
 """
 
 from __future__ import annotations
 
-import argparse
 import hashlib
 import json
 import os
@@ -16,7 +15,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from itertools import pairwise
 from pathlib import Path
 
 import yaml
@@ -30,7 +28,28 @@ NIAH_SPLIT = (
 NIAH_POOL_SHA256 = "15699b25054205022652bdbea182e5a742210eb68ac08e19c501a57a85882b3e"
 console = Console(width=140)
 
+# Both TokenGate attention paths in our vLLM extension use Triton.
+IMPLEMENTATIONS = {
+    "original": "TokenGate reference implementation",
+    "vllm": "TokenGate in vLLM (paged Triton)",
+    "vllm_tiled": "TokenGate in vLLM (tiled prefill)",
+    "vllm_base": "Base Qwen in vLLM (auto)",
+    "vllm_base_triton": "Base Qwen in vLLM (forced Triton)",
+}
+
+# Colors from the TokenGated Language Models v0.2.0 animation.
+CARDINAL, PINK, BASELINE = "#8C1515", "#E8B1AA", "#53565A"
+INK, LIGHT, WHITE = "#262626", "#CCCCCC", "#FFFFFF"
 PLOT_STYLE = {
+    "figure.facecolor": WHITE,
+    "axes.facecolor": WHITE,
+    "savefig.facecolor": WHITE,
+    "text.color": INK,
+    "axes.labelcolor": INK,
+    "axes.edgecolor": LIGHT,
+    "grid.color": LIGHT,
+    "xtick.color": BASELINE,
+    "ytick.color": BASELINE,
     "font.family": "serif",
     "font.size": 9,
     "axes.titlesize": 11,
@@ -71,10 +90,10 @@ def prepare_vllm_runtime(repository: str, branch: str, revision: str) -> dict:
     temporary directory. No existing vLLM installation or checkout is reused.
     The directory remains available for worker processes and failure inspection.
     Uses vLLM's precompiled editable-install workflow for native extensions;
-    the fork's Python and Triton kernels come from the requested Git revision.
+    the extension's Python and Triton kernels come from the requested Git revision.
 
     Args:
-        repository: HTTPS URL of the public vLLM fork.
+        repository: HTTPS URL of the public vLLM extension.
         branch: Published branch containing the requested revision.
         revision: Full Git commit SHA to pin for this notebook run.
 
@@ -95,7 +114,7 @@ def prepare_vllm_runtime(repository: str, branch: str, revision: str) -> dict:
     workspace = Path(tempfile.mkdtemp(prefix="tokengate-vllm-"))
     source, environment = workspace / "vllm", workspace / "venv"
     python = environment / "bin/python"
-    console.print(f"Download vLLM {branch} at {revision[:12]} into {workspace}")
+    console.print(f"Download our vLLM extension from {branch} at {revision[:12]} into {workspace}")
     _run_logged(
         [
             "git",
@@ -108,7 +127,7 @@ def prepare_vllm_runtime(repository: str, branch: str, revision: str) -> dict:
             str(source),
         ],
         workspace / "clone.log",
-        "Download the published vLLM fork",
+        "Download our vLLM extension",
     )
     ancestry = subprocess.run(
         ["git", "-C", str(source), "merge-base", "--is-ancestor", revision, "HEAD"],
@@ -150,7 +169,7 @@ def prepare_vllm_runtime(repository: str, branch: str, revision: str) -> dict:
             f"{ROOT}[benchmark]",
         ],
         workspace / "install.log",
-        "Install vLLM and benchmark dependencies",
+        "Install our vLLM extension and benchmark dependencies",
         env=env,
     )
     _run_logged(
@@ -169,7 +188,7 @@ def prepare_vllm_runtime(repository: str, branch: str, revision: str) -> dict:
         "Verify the downloaded TokenGate implementation",
         env=env,
     )
-    console.print(f"vLLM ready: {revision[:12]} in {environment}")
+    console.print(f"Our vLLM extension is ready at {revision[:12]} in {environment}")
     return {"vllm_source": source, "vllm_python": str(python)}
 
 
@@ -186,7 +205,7 @@ def show_hardware(saved_runs: list[Path], gpu: str) -> None:
     if not saved_runs:
         hosts.append(("Current inference host", hardware_info(), gpu))
     for label, hardware, selected_gpu in hosts:
-        table = Table(title=f"Inference hardware: {label}", show_header=False)
+        table = Table(title=f"Inference hardware ({label})", show_header=False)
         for name in (
             "cpu",
             "logical_cpus",
@@ -211,7 +230,7 @@ def show_hardware(saved_runs: list[Path], gpu: str) -> None:
 def show_checkpoints(configs: list[Path]) -> None:
     """Print the models, released checkpoints, gate layers, and configured budgets."""
     table = Table(
-        "Model", "Gate layer", "Checkpoint", "Budgets", title="Published checkpoints"
+        "Model", "Gate layer", "Checkpoint", "Retention budgets", title="Published checkpoints"
     )
     for path in configs:
         cfg = yaml.safe_load(path.read_text())
@@ -324,10 +343,10 @@ def run_benchmarks(
                 table = load_batching([run], [s["id"] for s in inputs["samples"]])
             manifest = json.loads((run / "manifest.json").read_text())
             console.print(
-                f"{run.name}: loaded {len(table[table.engine.isin(engines)])} settings, "
-                f"{manifest['warmups']} warmup(s), {manifest['repeats']} timing repetitions."
+                f"{run.name} ({len(table[table.engine.isin(engines)])} settings, "
+                f"warmup count {manifest['warmups']}, timed repetitions {manifest['repeats']})"
             )
-        console.print("Using saved measurements; inference will not run again.")
+        console.print("Replaying saved measurements.")
         return list(saved_runs)
     if (
         vllm_source is None
@@ -394,14 +413,12 @@ def run_benchmarks(
         if profile:
             command.append("--profile")
         _run_logged(command, output / f"{config.stem}.log", "Warm up and measure")
-        console.print(f"Finished. Raw results: {run}")
+        console.print(f"Raw results saved to {run}")
     return runs
 
 
 def show_answers(runs: list[Path], sample_id: str, engines: list[str]) -> None:
     """Print one example's first-repeat answers and recorded token agreement."""
-    from benchmarks.run_vllm_benchmark import LABELS
-
     answers = Table(
         "Model",
         "Implementation",
@@ -421,7 +438,7 @@ def show_answers(runs: list[Path], sample_id: str, engines: list[str]) -> None:
                 ):
                     answers.add_row(
                         row["model"],
-                        LABELS[row["engine"]],
+                        IMPLEMENTATIONS[row["engine"]],
                         str(row["budget"]),
                         row["answer"],
                         "yes" if row["correct"] else "no",
@@ -437,11 +454,11 @@ def show_answers(runs: list[Path], sample_id: str, engines: list[str]) -> None:
                 if validation["cross_engine_token_agreement"]
                 else "Generated tokens differ for at least one tested budget."
             )
-            console.print(f"{model}, original versus Triton: {agreement}")
+            console.print(f"Reference implementation vs. paged Triton for {model}. {agreement}")
         if validation.get("kernel_token_agreement") is not None:
             agreement = "match" if validation["kernel_token_agreement"] else "differ"
             console.print(
-                f"{model}, Triton versus tiled prefill: generated tokens {agreement}."
+                f"Paged Triton vs. tiled prefill for {model}. Generated tokens {agreement}."
             )
 
 
@@ -452,7 +469,7 @@ def niah_test_ids() -> list[str]:
     if len(ids) != 184 or len(set(ids)) != 184 or set(ids) & set(split["val"]):
         raise ValueError("Expected 184 distinct test IDs disjoint from validation")
     console.print(
-        f"Test split: {len(ids)} examples; {len(split['val'])} validation examples excluded."
+        f"NIAH uses {len(ids)} held-out examples and excludes {len(split['val'])} validation examples."
     )
     return ids
 
@@ -544,7 +561,7 @@ def run_batching_benchmarks(
     budget: int = 2048,
     sizes: tuple[int, ...] = (1, 2, 4, 8, 16),
 ) -> list[Path]:
-    """Run Section 6 on the verified held-out pool in a new output directory.
+    """Run the batching sweep on the verified held-out pool in a new output directory.
 
     For each model and size, measure static original/tiled/base inference,
     finite continuous tiled/base inference, and 60-second sustained windows.
@@ -600,8 +617,6 @@ def show_test_results(
         engines: Complete set of expected implementations for each model.
         output: Directory in which to write tradeoff-summary.json.
     """
-    from benchmarks.run_vllm_benchmark import LABELS
-
     models = {yaml.safe_load(path.read_text())["name"] for path in configs}
     if set(table.model) != models:
         raise ValueError("Test results do not cover the configured models")
@@ -616,13 +631,13 @@ def show_test_results(
         "K",
         "Correct",
         "Accuracy",
-        "TTFT (ms)",
-        title="Held-out retrieval and first-token latency (95% intervals)",
+        "Median TTFT (ms)",
+        title="NIAH retrieval accuracy and median TTFT (95% intervals)",
     )
     for row in table.itertuples():
         results.add_row(
             row.model,
-            LABELS[row.engine],
+            IMPLEMENTATIONS[row.engine],
             row.budget,
             f"{row.correct}/{row.examples}",
             f"{row.accuracy:.1f}% [{row.accuracy_low:.1f}, {row.accuracy_high:.1f}]",
@@ -631,24 +646,10 @@ def show_test_results(
     console.print(results)
     if table.inconsistent_examples.any():
         console.print(
-            "Some examples changed their generated tokens across repeats; "
-            "the scores above require every repeat to be correct."
+            "Generated tokens varied across repetitions for some examples. "
+            "We count an answer as correct only if every repetition was correct."
         )
     table.to_json(output / "tradeoff-summary.json", orient="records", indent=2)
-
-
-def show_comparison(table, output: Path) -> None:
-    """Export and display the latency figure at notebook resolution, then close it."""
-    import matplotlib.pyplot as plt
-    from IPython.display import display
-    from matplotlib_inline.backend_inline import set_matplotlib_formats
-
-    set_matplotlib_formats("retina", "svg")
-    figure = plot_comparison(table, output)
-    try:
-        display(figure)
-    finally:
-        plt.close(figure)
 
 
 def load_results(directories: list[Path]):
@@ -702,286 +703,6 @@ def load_results(directories: list[Path]):
             "Provide nonempty runs with distinct model/engine/budget cells"
         )
     return table, qualified
-
-
-def plot_comparison(table, output: Path):
-    """Plot latency and per-bar retrieval outcomes against base-model baselines.
-
-    One-example runs show correctness symbols; larger sets put accuracy in a row
-    below the bars. Pruned budgets show speed-up above the bar relative to the
-    faster base backend.
-
-    Args:
-        table: Aggregate measurements from load_results or load_tradeoff.
-        output: File stem; PNG, SVG, and PDF are written beside it.
-
-    Returns:
-        The Matplotlib figure, also usable in a notebook.
-    """
-    import matplotlib.pyplot as plt
-    import seaborn as sns
-    from matplotlib.lines import Line2D
-
-    from benchmarks.run_vllm_benchmark import LABELS, TOKEN_GATE_ENGINES
-
-    data = table[
-        table.engine.isin(TOKEN_GATE_ENGINES)
-        | (
-            table.engine.isin(["vllm_base", "vllm_base_triton"])
-            & table.budget.eq("All")
-        )
-    ].copy()
-    single_example = data["examples"].eq(1).all()
-    models = list(dict.fromkeys(data["model"]))
-    budgets = sorted(set(data["budget"]) - {"All"}, key=int) + ["All"]
-    configurations = [
-        (m, k)
-        for m in models
-        for k in budgets
-        if ((data.model == m) & (data.budget == k)).any()
-    ]
-    categories = [f"{model}\nK={budget}" for model, budget in configurations]
-    budget_labels = [
-        "K=All" if budget == "All" else f"K={int(budget):,}"
-        for _, budget in configurations
-    ]
-    data["Configuration"] = data["model"] + "\nK=" + data["budget"]
-    data["Implementation"] = data["engine"].map(LABELS)
-    centers = dict(zip(categories, range(len(categories)), strict=True))
-    group_widths = dict.fromkeys(categories, 0.9)
-    if not single_example:
-        cursor = 0.0
-        for category in categories:
-            width = 0.24 * data.Configuration.eq(category).sum()
-            centers[category] = cursor + width / 2
-            group_widths[category] = width
-            cursor += width + 0.28
-    model_spans = {}
-    for model in models:
-        model_categories = [
-            category
-            for category, (name, _) in zip(categories, configurations, strict=True)
-            if name == model
-        ]
-        first, last = model_categories[0], model_categories[-1]
-        model_spans[model] = (
-            centers[first] - group_widths[first] / 2,
-            centers[last] + group_widths[last] / 2,
-        )
-    model_centers = [(left + right) / 2 for left, right in model_spans.values()]
-    implementations = [LABELS[e] for e in LABELS if e in set(data.engine)]
-    palette = dict(
-        zip(
-            implementations,
-            sns.color_palette("colorblind", len(implementations)),
-            strict=True,
-        )
-    )
-    palette[LABELS["vllm_base"]] = "#a6a6a6"
-    palette[LABELS["vllm_base_triton"]] = "#a6a6a6"
-    palette[LABELS["vllm_tiled"]] = "#FFD700"
-    style = dict(PLOT_STYLE)
-    if not single_example:
-        style.update({"font.size": 11, "axes.titlesize": 14, "axes.labelsize": 12})
-    with (
-        sns.axes_style("whitegrid"),
-        plt.rc_context(style),
-    ):
-        fig, axes = plt.subplots(
-            1,
-            2,
-            figsize=(18, 5.2) if single_example else (22, 7.1),
-            layout="constrained",
-        )
-        for ax, metric, title, label in zip(
-            axes,
-            ["ttft_ms", "final_ms"],
-            [
-                "(a) Time to first token",
-                "(b) Time to final token",
-            ],
-            ["Latency (ms)", "Latency (ms)"],
-            strict=True,
-        ):
-            accuracy_labels = []
-            sns.barplot(
-                data=data,
-                x="Configuration",
-                y=metric,
-                hue="Implementation",
-                order=categories,
-                hue_order=implementations,
-                palette=palette,
-                errorbar=None,
-                saturation=1,
-                ax=ax,
-            )
-            baselines = (
-                data[data.engine.isin(["vllm_base", "vllm_base_triton"])]
-                .groupby("model")[metric]
-                .min()
-            )
-            for model, baseline in baselines.items():
-                ax.hlines(
-                    baseline,
-                    *model_spans[model],
-                    colors="#555555",
-                    linestyles="--",
-                    linewidth=1,
-                    zorder=3,
-                )
-            for container, implementation in zip(
-                ax.containers, implementations, strict=True
-            ):
-                if implementation in (
-                    LABELS["vllm_base_triton"],
-                    LABELS["vllm_tiled"],
-                ):
-                    for bar in container.patches:
-                        bar.set_hatch("xx")
-                        bar.set_edgecolor("black")
-                        bar.set_linewidth(0.5)
-                rows = (
-                    data[data.Implementation == implementation]
-                    .set_index("Configuration")
-                    .reindex(categories)
-                    .dropna(subset=[metric])
-                )
-                for bar, row in zip(container.patches, rows.itertuples(), strict=True):
-                    present = data.loc[
-                        data.Configuration == row.Index, "Implementation"
-                    ].tolist()
-                    present.sort(key=implementations.index)
-                    if not single_example:
-                        bar.set_width(0.24)
-                    center = (
-                        centers[row.Index]
-                        + (present.index(implementation) - (len(present) - 1) / 2)
-                        * bar.get_width()
-                    )
-                    bar.set_x(center - bar.get_width() / 2)
-                    latency = getattr(row, metric)
-                    speedup = (
-                        f"{baselines[row.model] / latency:.1f}×"
-                        if row.budget != "All"
-                        and row.model in baselines
-                        and latency > 0
-                        else ""
-                    )
-                    if single_example:
-                        outcome = "✓" if row.correct else "✗"
-                        color = "#176b47" if row.correct else "#b3261e"
-                    else:
-                        accuracy = 100 * row.correct / row.examples
-                        outcome = f"{accuracy:.1f}".rstrip("0").rstrip(".") + "%"
-                        color = "#333333"
-                    position = (bar.get_x() + bar.get_width() / 2, bar.get_height())
-                    outcome_label = ax.annotate(
-                        outcome,
-                        position if single_example else (center, 0),
-                        xycoords="data" if single_example else ax.get_xaxis_transform(),
-                        xytext=(0, 3 if single_example else -6),
-                        textcoords="offset points",
-                        ha="center",
-                        va="bottom" if single_example else "top",
-                        rotation=0 if single_example else 90,
-                        fontfamily="DejaVu Sans" if single_example else "serif",
-                        fontsize=9 if single_example else 10,
-                        fontweight="normal" if single_example else "bold",
-                        color=color,
-                        bbox={"facecolor": "white", "edgecolor": "none", "pad": 0.4},
-                        annotation_clip=False,
-                    )
-                    if not single_example:
-                        accuracy_labels.append(outcome_label)
-                    if speedup:
-                        ax.annotate(
-                            speedup,
-                            position,
-                            xytext=(0, 14 if single_example else 4),
-                            textcoords="offset points",
-                            ha="center",
-                            va="bottom",
-                            rotation=90,
-                            fontsize=7 if single_example else 9,
-                            color=plt.rcParams["text.color"]
-                            if single_example
-                            else "#555555",
-                            bbox={
-                                "facecolor": "white",
-                                "edgecolor": "none",
-                                "pad": 0.4,
-                            },
-                        )
-            ax.set(title=title, xlabel="", ylabel=label)
-            ax.set_xticks(list(centers.values()), budget_labels)
-            model_axis = ax.secondary_xaxis("bottom")
-            model_axis.set_xticks(model_centers, models)
-            accuracy_height = 0
-            if not single_example:
-                renderer = fig.canvas.get_renderer()
-                accuracy_height = (
-                    max(
-                        text.get_window_extent(renderer).height
-                        for text in accuracy_labels
-                    )
-                    * 72
-                    / fig.dpi
-                )
-                ax.annotate(
-                    "Accuracy",
-                    (0, 0),
-                    xycoords="axes fraction",
-                    xytext=(-10, -6 - accuracy_height / 2),
-                    textcoords="offset points",
-                    ha="right",
-                    va="center",
-                    fontsize=10,
-                    color="#444444",
-                    annotation_clip=False,
-                )
-                ax.tick_params(axis="x", pad=accuracy_height + 15, length=0)
-            model_axis.tick_params(
-                length=0,
-                pad=20 if single_example else accuracy_height + 37,
-                labelsize=8 if single_example else 11,
-            )
-            model_axis.spines["bottom"].set_visible(False)
-            ax.tick_params(axis="x", labelsize=7 if single_example else 10)
-            if not single_example:
-                ax.set_xlim(-0.14, cursor - 0.14)
-                for (_, right), (left, _) in pairwise(model_spans.values()):
-                    ax.axvline((left + right) / 2, color="#dddddd", linewidth=0.8)
-            ax.grid(axis="x", visible=False)
-            ax.set_axisbelow(True)
-            sns.despine(ax=ax)
-            ax.margins(y=0.14)
-            ax.set_ylim(bottom=0)
-            ax.get_legend().remove()
-        handles = [container.patches[0] for container in axes[0].containers]
-        legend_labels = list(implementations)
-        if single_example:
-            handles.extend(
-                [
-                    Line2D([], [], marker="$✓$", color="#176b47", linestyle="none"),
-                    Line2D([], [], marker="$✗$", color="#b3261e", linestyle="none"),
-                ]
-            )
-            legend_labels.extend(["Correct", "Incorrect"])
-        if not baselines.empty:
-            handles.append(Line2D([], [], color="#555555", linestyle="--"))
-            legend_labels.append("Fastest Base Qwen")
-        fig.legend(
-            handles,
-            legend_labels,
-            loc="outside upper center",
-            ncol=(len(legend_labels) + 1) // 2,
-            frameon=False,
-        )
-        output.parent.mkdir(parents=True, exist_ok=True)
-        for suffix in ("png", "pdf", "svg"):
-            fig.savefig(output.with_suffix("." + suffix), bbox_inches="tight", dpi=600)
-    return fig
 
 
 def load_tradeoff(directories: list[Path], expected_ids: list[str]):
@@ -1279,9 +1000,9 @@ def plot_batching(table, budget: str, output: Path):
     matched = table[table.base_settings == "matched"]
     models = matched.model.unique()
     styles = {
-        "original": ("Original TokenGate", "#0072B2", "o"),
-        "vllm_tiled": ("TokenGate in vLLM (tiled prefill)", "#E6A400", "D"),
-        "vllm_base": ("Base Qwen in vLLM (All, auto)", "#858585", "s"),
+        "original": (IMPLEMENTATIONS["original"], PINK, "o"),
+        "vllm_tiled": (IMPLEMENTATIONS["vllm_tiled"], CARDINAL, "D"),
+        "vllm_base": (IMPLEMENTATIONS["vllm_base"], BASELINE, "s"),
     }
     with sns.axes_style("whitegrid"), plt.rc_context(PLOT_STYLE):
         fig = plt.figure(
@@ -1312,8 +1033,8 @@ def plot_batching(table, budget: str, output: Path):
                         else (str(budget), "All")
                     )
                     for retained in budgets:
-                        k_label = "All" if retained == "All" else f"{int(retained):,}"
-                        label = name if engine == "vllm_base" else f"{name}, K={k_label}"
+                        k_label = "All" if retained == "All" else f"K = {int(retained):,}"
+                        label = name if engine == "vllm_base" else f"{name}, {k_label}"
                         line = ":" if retained == "All" and engine != "vllm_base" else "-"
                         data = selected[
                             (selected.engine == engine)
@@ -1355,8 +1076,9 @@ def plot_batching(table, budget: str, output: Path):
                                 marker=marker,
                                 linestyle=line,
                                 markersize=4,
-                                markeredgecolor="black",
-                                markeredgewidth=0.5,
+                                markeredgecolor=CARDINAL if engine == "original" else color,
+                                markeredgewidth=0.8,
+                                markerfacecolor=WHITE if line == ":" else color,
                                 linewidth=1.1,
                                 capsize=2,
                                 elinewidth=0.7,
@@ -1364,7 +1086,7 @@ def plot_batching(table, budget: str, output: Path):
                             )
                             handles[label] = artist
                 for column, ylabel in enumerate(
-                    ("Throughput (requests/s)", "p95 TTFT (ms)")
+                    ("Request throughput (requests/s)", "p95 TTFT (ms)")
                 ):
                     ax = axes[row_index, 2 * model_index + column]
                     ax.set(
@@ -1400,7 +1122,7 @@ def plot_batching(table, budget: str, output: Path):
                     if gated_value <= 0 or base_value <= 0:
                         continue
                     if metric == "requests_per_s":
-                        label = f"{gated_value / base_value:.2f}×"
+                        label = f"{gated_value / base_value:.1f}×"
                     else:
                         label = f"{base_value / gated_value:.1f}×"
                     ax = axes[1, 2 * model_index + column]
@@ -1413,7 +1135,7 @@ def plot_batching(table, budget: str, output: Path):
                         xycoords=bracket,
                         arrowprops=dict(
                             arrowstyle="|-|,widthA=0.3,widthB=0.3",
-                            color="#444444",
+                            color=BASELINE,
                             linewidth=0.9,
                             shrinkA=0,
                             shrinkB=0,
@@ -1428,8 +1150,8 @@ def plot_batching(table, budget: str, output: Path):
                         va="center",
                         fontsize=9,
                         fontweight="bold",
-                        color="#333333",
-                        bbox=dict(facecolor="white", edgecolor="none", pad=2),
+                        color=CARDINAL,
+                        bbox=dict(facecolor=WHITE, edgecolor="none", pad=2),
                     )
                     # Reserve space for the bracket while keeping row axes aligned.
                     for row_ax in axes[:, 2 * model_index + column]:
@@ -1481,17 +1203,12 @@ def show_batching_results(
     table = load_batching(complete, expected_ids, source_snapshots=source_snapshots)
     output.mkdir(parents=True, exist_ok=True)
     table.to_json(output / "summary.json", orient="records", indent=2)
-    labels = {
-        "original": "Original TokenGate",
-        "vllm_tiled": "TokenGate in vLLM (tiled prefill)",
-        "vllm_base": "Base Qwen in vLLM",
-    }
     for model in table.model.unique():
         selected = table[
             (table.model == model)
             & table.budget.astype(str).isin([str(budget), "All"])
         ]
-        report = Table(title=f"{model}, {len(expected_ids)} test examples")
+        report = Table(title=f"{model} on {len(expected_ids)} held-out NIAH examples")
         for column in (
             "Mode",
             "B / C",
@@ -1519,7 +1236,7 @@ def show_batching_results(
             report.add_row(
                 mode,
                 str(size),
-                labels.get(engine, engine),
+                IMPLEMENTATIONS.get(engine, engine),
                 str(retained),
                 settings,
                 f"{stats['requests_per_s']['mean']:.2f}",
@@ -1528,28 +1245,12 @@ def show_batching_results(
             )
         console.print(report)
     console.print(
-        f"TokenGate K={budget:,} is solid; K=All is dotted. "
-        "Base Qwen retains all tokens. "
-        "Continuous throughput uses sustained windows when available. "
-        "Accuracy in the tables counts each test example once."
+        f"Solid TokenGate lines show K = {budget:,}. Dotted lines show full retention (All). "
+        "Base Qwen uses the full prompt. For continuous batching, we report request "
+        "throughput and p95 TTFT from timed runs when available. "
+        "Retrieval accuracy counts each example once."
     )
     figure = plot_batching(table, str(budget), output / f"both-models-k{budget}-all")
     display(figure)
     plt.close(figure)
     return table
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("runs", nargs="+", type=Path)
-    parser.add_argument("--output", type=Path, required=True)
-    args = parser.parse_args()
-    table, _ = load_results(args.runs)
-    plot_comparison(table, args.output)
-    from rich.console import Console
-
-    Console().print(f"Saved PNG, PDF, and SVG to {args.output.parent}")
-
-
-if __name__ == "__main__":
-    main()
