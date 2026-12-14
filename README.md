@@ -1,11 +1,13 @@
 <p align="center"><img src="assets/title.png" width="60%" alt="Token-Gated Language Models"></p>
 
-<p align="center"><b>TokenGated Language Models introduce <i>latent context selection</i>: LLMs that manage their long context within a single prefill though end-to-end learning.</b></p>
+<p align="center"><b>TokenGated Language Models introduce <i>latent context selection</i>: LLMs that manage their long context within a single prefill pass through end-to-end learning.</b></p>
 <p align="center"><b>Up to 25x faster prefill at no accuracy loss.</b></p>
 
 
 <p align="center">
 <a href="https://arxiv.org/abs/2610.26754">Paper</a> ·
+<a href="https://luisgasparschroeder.com/blog/tokengate-vllm.html">Blog</a> ·
+<a href="https://colab.research.google.com/github/token-gate-llms/TokenGate/blob/main/examples/TokenGate_Demo.ipynb">Colab demo</a> ·
 <a href="#-quick-start">Quick start</a> ·
 <a href="#-how-it-works">How it works</a> ·
 <a href="#-reproducing-results">Reproducing results</a>
