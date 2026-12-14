@@ -16,5 +16,5 @@ an A100 80 GB for the 32K-token workload. The documented configuration uses
 eager execution with prefix caching, chunked prefill, and asynchronous
 scheduling disabled.
 
-The vLLM fork remains a separate dependency. Its installation instructions and
+The vLLM extension remains a separate dependency. Its installation instructions and
 the benchmark notebook are maintained here in TokenGate.

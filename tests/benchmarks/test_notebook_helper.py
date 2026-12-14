@@ -32,9 +32,10 @@ def test_answer_table_distinguishes_unchecked_from_disagreement(
     helpers["show_answers"]([tmp_path], "example", ["vllm_tiled", "vllm_base"])
     output = capsys.readouterr().out
     if agreement is None:
-        assert "original versus Triton" not in output
+        assert "Reference implementation vs. paged Triton" not in output
         assert "Generated tokens differ" not in output
     elif agreement:
+        assert "Reference implementation vs. paged Triton" in output
         assert "Generated tokens match at every tested budget" in output
     else:
         assert "Generated tokens differ for at least one tested budget" in output
@@ -679,15 +680,14 @@ def test_notebook_animation_stays_inline_without_a_giant_markdown_link():
     prefix = "data:image/gif;base64,"
     assert url.startswith(prefix)
     gif = base64.b64decode(url[len(prefix):], validate=True)
-    assert len(gif) == 6590766
-    assert hashlib.sha256(gif).hexdigest() == "60e0aed3dde449c40e52bffca3c72c66755f30fd097fa5cfc529eb88111e16ae"
+    assert gif.startswith(b"GIF89a")
+    assert int.from_bytes(gif[6:8], "little") == 800
+    assert int.from_bytes(gif[8:10], "little") == 500
+    assert len(gif) == 3458177
+    assert hashlib.sha256(gif).hexdigest() == "34ff4257eae0cc833d6107f30542ed17633125d508aa6b0a3734345e82d3012c"
 
 
-@pytest.mark.parametrize("cell_id,expected_hash", [
-    ("saved-latency-accuracy-plot", "fcafc29771f8437bfc5b9c95a543a19ddae5dd3127fa62b7b93b5c7e7bce0585"),
-    ("saved-batching-plot", "76774545e68840d5ce664febe6441b39f184de249ff45745a4aeb858e307f504"),
-])
-def test_reference_plots_survive_clearing_execution_outputs(cell_id, expected_hash):
+def test_batching_plot_survives_clearing_execution_outputs():
     import base64
     import hashlib
     from html.parser import HTMLParser
@@ -696,7 +696,7 @@ def test_reference_plots_survive_clearing_execution_outputs(cell_id, expected_ha
     for cell in notebook["cells"]:
         if cell["cell_type"] == "code":
             cell["outputs"] = []
-    plot = next(c for c in notebook["cells"] if c["id"] == cell_id)
+    plot = next(c for c in notebook["cells"] if c["id"] == "saved-batching-plot")
     assert plot["cell_type"] == "markdown"
     assert "cellView" not in plot["metadata"]
     source = "".join(plot["source"])
@@ -716,7 +716,7 @@ def test_reference_plots_survive_clearing_execution_outputs(cell_id, expected_ha
     assert url.startswith(prefix)
     png = base64.b64decode(url[len(prefix):], validate=True)
     assert png.startswith(b"\x89PNG\r\n\x1a\n")
-    assert hashlib.sha256(png).hexdigest() == expected_hash
+    assert hashlib.sha256(png).hexdigest() == "22b11dc8cdaa1ade670085c49b085ab3649f632086cfa77e8e94581307edfe48"
 
 
 def execute_form(source, namespace, **values):
@@ -772,18 +772,66 @@ def test_notebook_replay_and_disabled_benchmarks_need_no_gpu(
 ):
     namespace = notebook_setup()
     namespace["BATCH_RUNS"] = namespace["SAVED_RUNS"] if replay_batching else []
-    displays = []
-    monkeypatch.setitem(helpers, "show_batching_results", lambda *args, **kw: displays.append(args))
-    for cell_id in ("753e3b9b", "fc9b7fff", "297ce14c", "batching-results"):
+    loads = []
+    monkeypatch.setitem(helpers, "load_batching", lambda *args, **kw: loads.append(args))
+    for cell_id in ("published-measurements", "batching-results", "753e3b9b", "fc9b7fff", "297ce14c"):
         exec(notebook_cells[cell_id], namespace)
     assert not namespace["test_runs"]
-    assert bool(displays) == replay_batching
+    assert bool(loads) == replay_batching
+    assert namespace["tradeoff"] is namespace["published_single"]
     assert "vllm_python" not in namespace["RUNTIME"]
+
+
+def test_notebook_reproduces_published_comparisons_without_a_gpu(
+    notebook_setup, notebook_cells, capsys
+):
+    namespace = notebook_setup(RUN_INFERENCE=False)
+    for cell_id in (
+        "inference-api", "example-worker", "generate-answer", "published-measurements",
+        "batching-results", "serving-data", "serving-claims", "753e3b9b", "fc9b7fff",
+        "297ce14c", "kernel-claims", "reference-claims",
+    ):
+        exec(notebook_cells[cell_id], namespace)
+    assert len(namespace["serving"]) == 30  # Two models, three methods, five loads.
+    assert len(namespace["tradeoff"]) == 40
+    output = capsys.readouterr().out
+    assert "Recorded on A100" in output and "Dolores Park" in output
+    for value in ("9.0×", "25.5×", "4.9×", "12.8×", "183/184", "2.94×", "3.69×", "25.9%"):
+        assert value in output
+
+
+def test_serving_brackets_connect_each_models_peak_measurements(notebook_setup, notebook_cells):
+    import matplotlib.pyplot as plt
+
+    ns = notebook_setup(RUN_INFERENCE=False)
+    for key in ("published-measurements", "batching-results", "serving-data"):
+        exec(notebook_cells[key], ns)
+    plots = {}
+
+    def capture(fig, directory, name, source):
+        plots[name] = fig.axes[0]
+        plt.close(fig)
+
+    ns["show_figure"] = capture
+    exec(notebook_cells["serving-figure"], ns)
+    data = ns["serving"]
+    peak = data[data["size"] == data["size"].max()].set_index(["model", "engine", "budget"])
+    for name, metric, scale in (("throughput", "requests_per_s", 1), ("p95-ttft", "ttft_p95_ms", 1000)):
+        ax = plots[f"tokengate-vllm-serving-{name}"]
+        brackets = [line for line in ax.lines if not line.get_clip_on()
+                    and len(set(line.get_xdata())) == 1 and line.get_xdata()[0] > 1]
+        assert len(brackets) == 2
+        assert not any("C =" in text.get_text() for text in ax.texts)
+        for line, model in zip(brackets, sorted(data.model.unique())):
+            assert line.get_color() == ns["MODEL_STYLES"][model][0]
+            base = peak.loc[(model, "vllm_base", "All"), metric] / scale
+            gated = peak.loc[(model, "vllm_tiled", "2048"), metric] / scale
+            assert sorted(line.get_ydata()) == pytest.approx(sorted([base, gated]))
 
 
 @pytest.mark.parametrize("controls,models,engines,budgets", [
     ({}, ["Qwen3-1.7B"], ["vllm_tiled", "vllm_base"], [64, 2048]),
-    ({"MODEL": "Qwen3.5-2B", "COMPARISON": "Paged and tiled prefill", "RETENTION_BUDGET": "512"},
+    ({"MODEL": "Qwen3.5-2B", "COMPARISON": "Paged Triton and tiled prefill", "RETENTION_BUDGET": "512"},
      ["Qwen3.5-2B"], ["vllm", "vllm_tiled", "vllm_base"], [512]),
     ({"MODEL": "Both models", "COMPARISON": "All implementations", "RETENTION_BUDGET": "Full sweep"},
      ["Qwen3-1.7B", "Qwen3.5-2B"], ["original", "vllm", "vllm_tiled", "vllm_base", "vllm_base_triton"],
@@ -792,10 +840,12 @@ def test_notebook_replay_and_disabled_benchmarks_need_no_gpu(
 def test_notebook_dropdowns_reach_the_runner(
     helpers, notebook_setup, notebook_cells, monkeypatch, controls, models, engines, budgets
 ):
-    namespace = notebook_setup(**controls)
+    comparison = dict(controls)
+    namespace = notebook_setup(MODEL=comparison.pop("MODEL", "Qwen3-1.7B"))
     calls = []
+    monkeypatch.setitem(helpers, "show_hardware", lambda *args: None)
     monkeypatch.setitem(helpers, "run_benchmarks", lambda *args, **kw: calls.append((args, kw)) or [])
-    exec(notebook_cells["a26f141f"], namespace)
+    execute_form(notebook_cells["a26f141f"], namespace, **comparison)
     (configs, _), options = calls.pop()
     assert [yaml.safe_load(path.read_text())["name"] for path in configs] == models
     assert [path.name for path in options["saved_runs"]] == models
@@ -808,18 +858,17 @@ def test_notebook_opt_in_batching_prepares_runtime_and_uses_controls(
     helpers, notebook_setup, notebook_cells, monkeypatch
 ):
     namespace = notebook_setup()
-    exec(notebook_cells["753e3b9b"], namespace)
-    prepared, launches, displays = [], [], []
+    prepared, launches, loads = [], [], []
     namespace["ensure_runtime"] = lambda **kw: prepared.append(kw)
     monkeypatch.setitem(helpers, "run_batching_benchmarks", lambda *args, **kw: launches.append(kw) or ["new-run"])
-    monkeypatch.setitem(helpers, "show_batching_results", lambda *args, **kw: displays.append((args, kw)))
+    monkeypatch.setitem(helpers, "load_batching", lambda *args, **kw: loads.append(args))
     execute_form(notebook_cells["batching-results"], namespace,
                  RUN_BATCHING=True, BATCH_BUDGET="512", MAX_BATCH_SIZE="4")
     assert prepared == [{"require_reference": True}]
     assert launches[0]["budget"] == 512
     assert launches[0]["sizes"] == (1, 2, 4)
-    assert displays[0][0][0] == ["new-run"]
-    assert displays[0][1]["budget"] == 512
+    assert loads[0][0] == ["new-run"]
+    assert len(loads[0][1]) == 184
     assert namespace["BATCH_RUNS"] == []  # New runs do not become an implicit replay.
 
 
@@ -828,21 +877,25 @@ def test_notebook_accuracy_replay_creates_new_figure_directory(
 ):
     namespace = notebook_setup()
     namespace["TEST_SAVED_RUNS"] = namespace["SAVED_RUNS"]
+    exec(notebook_cells["published-measurements"], namespace)
+    loaded = namespace["published_single"].copy()
     monkeypatch.setitem(helpers, "run_benchmarks", lambda *args, **kw: kw["saved_runs"])
-    monkeypatch.setitem(helpers, "load_tradeoff", lambda *args: "loaded-results")
+    monkeypatch.setitem(helpers, "load_tradeoff", lambda *args: loaded)
     displayed = []
 
     def show_results(table, configs, engines, output):
-        assert table == "loaded-results"
+        assert table is loaded
         assert output.is_dir()
         assert engines == namespace["ALL_ENGINES"]
         displayed.append(output)
 
     monkeypatch.setitem(helpers, "show_test_results", show_results)
-    monkeypatch.setitem(helpers, "show_comparison", lambda *args: None)
-    for cell_id in ("753e3b9b", "fc9b7fff", "297ce14c"):
+    for cell_id in ("batching-results", "serving-data", "753e3b9b", "fc9b7fff", "297ce14c"):
         exec(notebook_cells[cell_id], namespace)
-    assert displayed == [namespace["OUTPUT"] / "heldout"]
+    execute_form(notebook_cells["benchmark-details"], namespace, SHOW_DETAILS=True)
+    assert displayed == [namespace["TEST_OUTPUT"]]
+    assert displayed[0].parent == namespace["OUTPUT"]
+    assert (displayed[0] / "tradeoff-summary.json").is_file()
 
 
 def test_notebook_bootstrap_isolates_python_and_builds_reference_only_on_request(
@@ -887,4 +940,6 @@ def test_notebook_bootstrap_isolates_python_and_builds_reference_only_on_request
     namespace["ensure_runtime"](require_reference=True)
     assert len(commands) == 3  # Probe, build, and verify; no second environment setup.
     assert commands[1][0] == [python, str(build)]
+    assert commands[1][1]["env"]["PATH"].split(":")[0] == str(Path(python).parent)
+    assert commands[1][1]["env"]["CUDA_VISIBLE_DEVICES"] == "2"
     assert "c++20" in build.read_text()

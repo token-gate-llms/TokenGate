@@ -16,7 +16,7 @@ Run these commands from a directory where you keep your checkouts. They create
 the base model, trained gate, and paired adapter.
 
 ```bash
-# Install the TokenGate vLLM fork.
+# Install the TokenGate vLLM extension.
 git clone --branch lgs/tokengate \
     https://github.com/luis-gasparschroeder/vllm.git tokengate-vllm
 cd tokengate-vllm
