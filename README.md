@@ -1,7 +1,7 @@
 <p align="center"><img src="assets/title.png" width="60%" alt="Token-Gated Language Models"></p>
 
-<p align="center"><b>TokenGated Language Models introduce <i>latent context selection</i>: LLMs that manage their long context within a single prefill pass by selectively propagating the tokens that matter.</b></p>
-<p align="center"><b>Up to 25x faster prefill at no accuracy loss, with an end-to-end learnable gating module.</b></p>
+<p align="center"><b>TokenGated Language Models introduce <i>latent context selection</i>: LLMs that manage their long context within a single prefill though end-to-end learning.</b></p>
+<p align="center"><b>Up to 25x faster prefill at no accuracy loss.</b></p>
 
 
 <p align="center">
