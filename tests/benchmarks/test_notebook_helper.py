@@ -680,8 +680,11 @@ def test_notebook_animation_stays_inline_without_a_giant_markdown_link():
     prefix = "data:image/gif;base64,"
     assert url.startswith(prefix)
     gif = base64.b64decode(url[len(prefix):], validate=True)
-    assert len(gif) == 14375426
-    assert hashlib.sha256(gif).hexdigest() == "bb470bd869d9a6bd46f888e07614894fee7b98a81a84c331a70b31b5ad348fbf"
+    assert gif.startswith(b"GIF89a")
+    assert int.from_bytes(gif[6:8], "little") == 800
+    assert int.from_bytes(gif[8:10], "little") == 500
+    assert len(gif) == 3458177
+    assert hashlib.sha256(gif).hexdigest() == "34ff4257eae0cc833d6107f30542ed17633125d508aa6b0a3734345e82d3012c"
 
 
 def test_batching_plot_survives_clearing_execution_outputs():
