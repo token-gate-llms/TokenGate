@@ -1,7 +1,7 @@
 <p align="center"><img src="assets/title.png" width="60%" alt="Token-Gated Language Models"></p>
 
-<p align="center"><b>LLMs that can <I>skim</I> their context to selectively read the tokens that matter.</b></p>
-<p align="center"><b>Process all your context with up to 11x speedups and 3x lower memory during prefill, at no accuracy loss.</b></p>
+<p align="center"><b>TokenGated Language Models introduce <i>latent context selection</i>: LLMs that manage their long context within a single prefill pass by selectively propagating the tokens that matter.</b></p>
+<p align="center"><b>Up to 25x faster prefill at no accuracy loss, with an end-to-end learnable gating module.</b></p>
 
 
 <p align="center">
@@ -21,10 +21,10 @@ the [benchmark notebook](examples/inference-vllm.ipynb).
 
 ## ⚡ What is TokenGate?
 
-Current language models read all tokens of their input context, processing each one through all model layers. **TokenGated Language Models can *skim*, selectively processing only context that matters** through learned token selection for up to **11.3x faster** prefill with **3.4x lower memory** at **no accuracy degradation**. TokenGate extends existing models to enable conditional computing, akin to MoE layers, but for a different scaling dimension: context tokens. 
+Current language models read every token of their input context, processing each one through all model layers. **TokenGated Language Models introduce *latent context selection*: an end-to-end learnable gating module scores the context inside the model and selectively propagates only the tokens that matter, letting the model manage its long context within a single prefill pass** — no retrieval round-trips and no separate compression step. This delivers up to **11.3x faster** single-request prefill with **3.4x lower memory** at **no accuracy loss**, and up to **25x faster** p95 time-to-first-token when serving with continuous batching in vLLM. TokenGate extends existing models to enable conditional computation, akin to MoE layers, but for a different scaling dimension: context tokens.
 
 ## 🔥 Make your LLM a Token-Gated Language Model
-TokenGate is **a drop-in neural network component that extends existing trained models** (e.g., trained transformers or hybrid architectures) to enable learnable token selection with light-weight adaptation. You can **adapt your model with TokenGate as a replacement to standard fine-tuning or PEFT**. While standard fine-tuning allows models to improve task-specific accuracy, training models with TokenGate allows models to *improve both accuracy and prefill efficiency* for Pareto-optimal inference performance. Training with TokenGate is as simple and efficient as standard PEFT training.
+TokenGate is **a drop-in neural network component that extends existing trained models** (e.g., trained transformers or hybrid architectures) to enable latent context selection via end-to-end trainable token pruning, with light-weight adaptation. This speeds up long-context processing across a wide variety of tasks — QA, code completion, retrieval, and summarization. You can **adapt your model with TokenGate as a replacement to standard fine-tuning or PEFT**. While standard fine-tuning allows models to improve task-specific accuracy, training models with TokenGate allows models to *improve both accuracy and prefill efficiency* for Pareto-optimal inference performance. Training with TokenGate is as simple and efficient as standard PEFT training.
 
 <p align="center"><img src="assets/results_figure.png" width="70%" alt="TokenGate headline results: up to 11.3× faster TTFT and 3.4× lower peak memory at matched accuracy"></p>
 
@@ -41,9 +41,15 @@ Recommended: `python kernels/fa2bias/build.py` builds the fast
 FlashAttention-2 key-bias kernel that the dense-Qwen3 defaults use (needs
 `nvcc`). Everything also runs without it via FlexAttention: inference falls
 back automatically with a warning; training asks for an explicit
-`attn_backend="flex".
+`attn_backend="flex"`.
 
 ## 🚀 Quick start
+
+New to TokenGate? The [demo notebook](examples/TokenGate_Demo.ipynb), also
+available in
+[Colab](https://colab.research.google.com/github/token-gate-llms/TokenGate/blob/main/examples/TokenGate_Demo.ipynb),
+walks through the key ideas and how to make your model a TokenGated Language
+Model.
 
 ### Inference with vLLM
 
@@ -173,11 +179,16 @@ time-to-first-token and the peak-memory savings come from. Everything outside
 the `{state}` placeholder (instructions, the question, the generated answer)
 is never pruned.
 
-The top-*K* selection introduces a challenge for end-to-end training since top-*K is non-differentiable. 
-To address this we introduce *Token-gated attention**, a mechanism which re-weights each kept token's
-attention logic using its token importance score, providing a gradient path for e2e training.
-The gate trains end-to-end with standard next-token prediction, jointly with
-the model backbone.
+Selection happens on the tokens' latent representations at layer *L*, not on
+the raw text — hence *latent context selection*: within a single prefill
+pass, the model itself decides which tokens continue through the stack.
+
+The top-*K* selection introduces a challenge for end-to-end training, since
+top-*K* is non-differentiable. To address this we introduce **token-gated
+attention**, a mechanism that re-weights each kept token's attention logits
+using its token importance score, providing a gradient path for end-to-end
+training. The gate trains end-to-end with standard next-token prediction,
+jointly with the model backbone.
 
 ## 📊 Reproducing results
 
