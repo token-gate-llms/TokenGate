@@ -13,13 +13,6 @@
 <a href="#-reproducing-results">Reproducing results</a>
 </p>
 
-**New in v0.2.0**
-
-Serve the released Qwen3-1.7B and Qwen3.5-2B TokenGate
-checkpoints with continuous batching and tiled prefill in our vLLM extension.
-Start with the [vLLM setup and inference example](docs/vllm.md), or explore
-the [benchmark notebook](examples/inference-vllm.ipynb).
-
 
 ## ⚡ What is TokenGate?
 
