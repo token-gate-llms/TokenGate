@@ -1,0 +1,56 @@
+name: Request model support
+description: Tell us which model you’d like to use with TokenGate and why.
+title: "[Model support] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        [Search existing issues](https://github.com/token-gate-llms/TokenGate/issues?q=is%3Aissue) for your model first.
+        If someone has already requested it, tell us about your workload there.
+        Otherwise, include the model name in the issue title.
+
+  - type: input
+    id: checkpoint
+    attributes:
+      label: Which model would you like to use?
+      description: Share a Hugging Face link or the exact model ID.
+      placeholder: RedHatAI/gemma-4-26B-A4B-it-FP8-dynamic
+    validations:
+      required: true
+
+  - type: dropdown
+    id: usage
+    attributes:
+      label: How would you like to use TokenGate?
+      options:
+        - Serving with our vLLM extension
+        - Inference with the TokenGate API
+        - Training a TokenGated Language Model
+        - I’m not sure yet
+    validations:
+      required: true
+
+  - type: textarea
+    id: workload
+    attributes:
+      label: What are you working on?
+      description: What would you like TokenGate to help you do?
+      placeholder: I’d like to reduce prefill time when answering questions about long documents.
+    validations:
+      required: true
+
+  - type: textarea
+    id: setup
+    attributes:
+      label: What’s your setup?
+      description: Share any details you know about your GPUs, precision, typical prompt length and number of concurrent requests.
+
+  - type: checkboxes
+    id: contribution
+    attributes:
+      label: Would you like to help?
+      options:
+        - label: I can test the model on my workload
+        - label: I can run benchmarks
+        - label: I can help implement support for this model

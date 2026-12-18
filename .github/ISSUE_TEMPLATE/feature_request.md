@@ -1,6 +1,6 @@
 ---
 name: Feature request
-about: Suggest an improvement or new capability
+about: Suggest an improvement. For a new model, choose “Request model support”.
 title: ""
 labels: enhancement
 ---

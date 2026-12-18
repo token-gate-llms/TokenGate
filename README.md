@@ -5,12 +5,13 @@
 
 
 <p align="center">
-<a href="https://arxiv.org/abs/2610.26754">Paper</a> ·
-<a href="https://luisgasparschroeder.com/blog/tokengate-vllm.html">Blog</a> ·
-<a href="https://colab.research.google.com/github/token-gate-llms/TokenGate/blob/main/examples/TokenGate_Demo.ipynb">Colab demo</a> ·
-<a href="#-quick-start">Quick start</a> ·
-<a href="#-how-it-works">How it works</a> ·
-<a href="#-reproducing-results">Reproducing results</a>
+<a href="https://arxiv.org/abs/2610.26754">Paper</a> &ensp;
+<a href="https://luisgasparschroeder.com/blog/tokengate-vllm.html">Blog</a> &ensp;
+<a href="https://colab.research.google.com/github/token-gate-llms/TokenGate/blob/main/examples/TokenGate_Demo.ipynb">Colab demo</a> &ensp;
+<a href="#-quick-start">Quick start</a> &ensp;
+<a href="#-how-it-works">How it works</a> &ensp;
+<a href="#-reproducing-results">Reproducing results</a> &ensp;
+<a href="ROADMAP.md">Roadmap</a>
 </p>
 
 
@@ -57,6 +58,8 @@ The [notebook](examples/inference-vllm.ipynb), also available in
 [Colab](https://colab.research.google.com/github/token-gate-llms/TokenGate/blob/v0.2.0/examples/inference-vllm.ipynb), supports both Qwen3-1.7B and
 Qwen3.5-2B, with model comparisons, retention budgets, and optional accuracy
 and serving benchmarks. It installs the pinned vLLM extension automatically.
+
+Want to serve another model? [Request model support](https://github.com/token-gate-llms/TokenGate/issues/new?template=model_support.yml).
 
 ### Inference with the TokenGate API
 
