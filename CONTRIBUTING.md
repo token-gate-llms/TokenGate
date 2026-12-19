@@ -1,5 +1,15 @@
 # Contributing to TokenGate
 
+## Before you start
+
+Check the [roadmap](ROADMAP.md) and [search existing issues](https://github.com/token-gate-llms/TokenGate/issues?q=is%3Aissue).
+If you’d like to work on an issue, leave a comment describing what you plan to
+implement or test.
+
+- [Request model support](https://github.com/token-gate-llms/TokenGate/issues/new?template=model_support.yml) to tell us which checkpoint you’d like to train or serve
+- [Suggest a feature](https://github.com/token-gate-llms/TokenGate/issues/new?template=feature_request.md) for other improvements
+- [Report a bug](https://github.com/token-gate-llms/TokenGate/issues/new?template=bug_report.md) if something doesn’t work as documented
+
 ## Setup
 
 TokenGate requires Python 3.10 or newer and PyTorch 2.9 or newer. To get started:
