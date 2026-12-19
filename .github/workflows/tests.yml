@@ -57,7 +57,7 @@ jobs:
       - name: Prefill memory
         run: .venv/bin/python -m tests.inference.test_prefill_memory
       - name: Benchmark and padding regressions
-        run: .venv/bin/python -m pytest tests/benchmarks tests/inference/test_prefill_padding.py -q
+        run: .venv/bin/python -m pytest tests/benchmarks tests/inference/test_prefill_padding.py tests/test_check_links.py -q
 
   tests:
     # Require this stable check name in the main branch's protection/ruleset.
