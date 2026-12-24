@@ -26,6 +26,22 @@ For CUDA training, you can build the fast attention kernel with
 `python kernels/fa2bias/build.py` (requires `nvcc`). Without it, inference
 falls back to FlexAttention; training needs `attn_backend="flex"`.
 
+## Linting
+
+Run Ruff from the repository root:
+
+```bash
+uvx ruff@0.17.8 check .
+```
+
+It checks the `E4`, `E7`, `E9` and `F` rules. Some rules that the existing code breaks are ignored in `pyproject.toml`. To see those violations too, run:
+
+```bash
+uvx ruff@0.17.8 check . --select E4,E7,E9,F
+```
+
+GitHub Actions runs the first command on every pull request. 
+
 ## Tests
 
 Tests live under `tests/`, grouped by subsystem. Run each script as a module
