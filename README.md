@@ -55,7 +55,7 @@ clone our vLLM extension at the tested revision, download the model and its trai
 gate and adapter, and run one inference with tiled prefill.
 
 The [notebook](examples/inference-vllm.ipynb), also available in
-[Colab](https://colab.research.google.com/github/token-gate-llms/TokenGate/blob/v0.2.0/examples/inference-vllm.ipynb), supports both Qwen3-1.7B and
+[Colab](https://colab.research.google.com/github/token-gate-llms/TokenGate/blob/main/examples/inference-vllm.ipynb), supports both Qwen3-1.7B and
 Qwen3.5-2B, with model comparisons, retention budgets, and optional accuracy
 and serving benchmarks. It installs the pinned vLLM extension automatically.
 
